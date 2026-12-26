@@ -3,7 +3,42 @@ import Testing
 
 @testable import ClipboardCore
 
+@Test func installerWaitsForBothDirectionsAndPauseFiles() throws {
+    let support = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: support) }
+    let idle = RemoteState()
+    #expect(idle.allowsUpdate(support: support))
+    for state in [Connection.active, .unknown] {
+        #expect(!RemoteState(inbound: state).allowsUpdate(support: support))
+        #expect(!RemoteState(outbound: state).allowsUpdate(support: support))
+    }
+    #expect(!FileManager.default.fileExists(atPath: support.path))
+    for name in ["UU-Unic/paused-revision", "CatToolbox/Tools/clipboard/manual-pause.json"] {
+        let url = support.appendingPathComponent(name)
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: url)
+        #expect(!idle.allowsUpdate(support: support))
+        #expect(FileManager.default.fileExists(atPath: url.path))
+        try FileManager.default.removeItem(at: url)
+        #expect(idle.allowsUpdate(support: support))
+    }
+}
+
+@Test func displaySleepRequiresBothDirectionsToStayIdle() {
+    #expect(RemoteState().allowsDisplaySleep(latestHost: .idle))
+    for state in [Connection.active, .unknown] {
+        #expect(!RemoteState(outbound: state).allowsDisplaySleep(latestHost: .idle))
+        #expect(!RemoteState(inbound: state).allowsDisplaySleep(latestHost: .idle))
+        #expect(!RemoteState().allowsDisplaySleep(latestHost: state))
+    }
+}
+
 @Test func uiProcessIsNotARemoteSession() {
+    #expect(
+        !RemoteProbe.isUUAssertion(
+            process: "CatToolbox", kind: "PreventUserIdleDisplaySleep", level: 255,
+            label: "CatToolbox.DisplayAwake"))
     #expect(
         !RemoteProbe.isUUAssertion(
             process: "runningboardd", kind: "PreventUserIdleDisplaySleep", level: 1, label: "UURemote"))

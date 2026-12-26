@@ -3,6 +3,7 @@ import SwiftUI
 import ToolboxKit
 
 extension CampusTool {
+    var pairsInQuickPanel: Bool { true }
     var detailText: String {
         switch status {
         case .off: settings.hasAccount ? "开启后，连接校园 Wi‑Fi 时会自动检查网络" : "添加校园账号后即可开启自动登录"
@@ -29,36 +30,62 @@ extension CampusTool {
 
 struct CampusQuickView: View {
     let tool: CampusTool
-    var body: some View {
-        ToolQuickCard(title: tool.descriptor.name, openDetails: tool.openDetails) {
-            SwitchView(label: "自动登录", binding: tool.toolEnabledBinding, mini: true, showText: true)
-                .disabled(tool.editingKeychain)
-        } content: {
-            HStack(spacing: 8) {
-                if tool.status.busy {
-                    ProgressView().controlSize(.small)
-                    Text(tool.summary.label).font(.system(size: 12.5, weight: .medium))
-                } else {
-                    ToolStatusLabel(summary: tool.summary)
-                }
-                Spacer(minLength: 2)
-                if !tool.settings.hasAccount || tool.summary.health == .needsAttention {
-                    ToolActionButton(
-                        title: tool.settings.hasAccount ? "查看详情" : "设置账号",
-                        highlighted: true, compact: true, action: tool.openDetails)
-                } else {
-                    SymbolButton(symbol: "arrow.clockwise", title: "重新检测", size: 28, fontSize: 13) {
-                        if tool.isEnabled {
-                            tool.retry()
-                        } else if tool.authorized {
-                            tool.diagnose()
-                        } else {
-                            tool.openDetails()
-                        }
-                    }.disabled(tool.status.busy)
-                }
-            }.frame(minHeight: 30).padding(.top, 10)
+    @Environment(\.quickPair) private var paired
+    @Environment(\.colorScheme) private var scheme
+
+    private var state: String {
+        if !tool.settings.hasAccount { return "设置账号" }
+        if !paired { return tool.summary.label }
+        switch tool.status {
+        case .online: return "已连接"
+        case .otherRoute: return "非默认出口"
+        case .permission: return "等待授权"
+        case .waiting: return "等待接入"
+        default: return tool.summary.label
         }
+    }
+
+    var body: some View {
+        let compact = paired && tool.settings.hasAccount
+        HStack(spacing: paired ? 7 : 10) {
+            if tool.settings.hasAccount {
+                ControlToggle(
+                    title: "校园网自动登录", symbol: "graduationcap.fill",
+                    isOn: tool.toolEnabledBinding, tint: Color(rgb: 0x6764df), size: paired ? 36 : 38
+                )
+                .disabled(tool.editingKeychain)
+            } else {
+                Button {
+                    tool.setEnabled(true)
+                } label: {
+                    ControlIcon(symbol: "graduationcap.fill", size: paired ? 36 : 38)
+                }.buttonStyle(Touchable(radius: 19)).disabled(tool.editingKeychain)
+                    .accessibilityLabel("设置校园网账号").help("设置校园网账号")
+            }
+            Button(action: tool.openDetails) {
+                ControlLabel(
+                    title: tool.descriptor.name, subtitle: state,
+                    subtitleColor: tool.summary.health == .needsAttention ? Palette(scheme).warning : nil,
+                    compact: paired, chevron: !compact || tool.summary.health == .needsAttention)
+            }.buttonStyle(.plain).help(tool.summary.label + " · 查看校园网详情")
+            if tool.status.busy {
+                ProgressView().controlSize(.small).frame(width: 24)
+            } else if tool.settings.hasAccount && tool.summary.health != .needsAttention {
+                SymbolButton(
+                    symbol: "arrow.clockwise", title: tool.isEnabled ? "重试校园网登录" : "检查校园网",
+                    size: paired ? 24 : 30, fontSize: 13
+                ) {
+                    if tool.isEnabled {
+                        tool.retry()
+                    } else if tool.authorized {
+                        tool.diagnose()
+                    } else {
+                        tool.openDetails()
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 11).frame(maxWidth: .infinity, minHeight: 55)
     }
 }
 
@@ -72,7 +99,7 @@ struct CampusDetailView: View {
     private var p: Palette { Palette(scheme) }
 
     private var accountNote: String {
-        guard tool.settings.hasAccount else { return "统一认证和上网网关共用一套账号" }
+        guard tool.settings.hasAccount else { return "统一认证和上网网关共用同一账号" }
         switch tool.accountReadiness {
         case .unknown: return "两站共用，已存入本机钥匙串"
         case .ready: return "两站共用，已验证可静默读取"
@@ -82,90 +109,126 @@ struct CampusDetailView: View {
     }
 
     var body: some View {
-        ToolPage(title: tool.descriptor.name, subtitle: CampusLink.coverage) {
-            SwitchView(label: "自动登录", binding: tool.toolEnabledBinding, showText: true)
-                .disabled(tool.editingKeychain)
-        } content: {
-            statusCard
-            SettingsGroup(title: "登录与权限") {
-                SettingLine(
-                    symbol: "person.badge.key", title: "校园账号",
-                    note: accountNote
+        SettingsBody {
+            VStack(alignment: .leading, spacing: 15) {
+                PrimarySetting(
+                    active: tool.isEnabled,
+                    title: "自动登录校园网", detail: tool.detailText,
+                    warning: tool.status.summary.health == .needsAttention,
+                    switchLabel: tool.isEnabled ? "已开启" : "已关闭"
                 ) {
-                    ToolActionGroup(spacing: 5) {
-                        if tool.settings.hasAccount {
-                            SymbolButton(symbol: "trash", title: "移除校园账号", size: 29, fontSize: 13) {
-                                showDelete = true
-                            }
-                            if tool.accountReadiness == .legacy {
-                                action("迁移账号", accent: true) { Task { await tool.migrateAccount() } }
-                                    .disabled(tool.status.busy)
-                            }
-                        }
-                        action(tool.settings.hasAccount ? "更新账号" : "添加账号", accent: !tool.settings.hasAccount) {
-                            tool.accountError = nil
-                            tool.showAccount = true
-                        }
-                    }.disabled(tool.editingKeychain)
+                    SwitchView(label: "自动登录", binding: tool.toolEnabledBinding)
+                        .disabled(tool.editingKeychain).testLocation("campus.auto")
                 }
-                SettingDivider()
-                SettingLine(symbol: "location", title: "识别 Wi‑Fi 名称", note: "macOS 需要定位权限，工具箱不读取坐标") {
-                    if tool.authorized {
-                        Label("已允许", systemImage: "checkmark").labelStyle(.titleAndIcon)
-                            .font(.system(size: 12.5, weight: .medium)).foregroundStyle(p.accent)
+                ToolSections([
+                    ToolSection("campus.access", "账号与权限"),
+                    ToolSection(
+                        "campus.options", "连接选项", targets: ["campus.behavior"],
+                        attention: tool.settings.clearsFullList),
+                ]) { section in
+                    if section == "campus.access" {
+                        SettingsGroup(title: "") {
+                            if tool.authorized || tool.status.busy {
+                                status
+                                SettingDivider()
+                            }
+                            SettingLine(
+                                title: "校园账号",
+                                note: accountNote
+                            ) {
+                                ToolActionGroup(spacing: 5) {
+                                    if tool.settings.hasAccount {
+                                        SymbolButton(symbol: "trash", title: "移除校园账号", size: 29, fontSize: 13) {
+                                            showDelete = true
+                                        }
+                                        if tool.accountReadiness == .legacy {
+                                            action("迁移账号", accent: true) { Task { await tool.migrateAccount() } }
+                                                .disabled(tool.status.busy)
+                                        }
+                                    }
+                                    action(
+                                        tool.settings.hasAccount ? "更新账号" : "添加账号",
+                                        accent: !tool.settings.hasAccount
+                                    ) {
+                                        tool.accountError = nil
+                                        tool.showAccount = true
+                                    }.testLocation("campus.account")
+                                }.disabled(tool.editingKeychain)
+                            }
+                            SettingDivider()
+                            SettingLine(title: "识别 Wi‑Fi 名称", note: "macOS 需要定位权限，工具箱不读取坐标") {
+                                if tool.authorized {
+                                    Label("已允许", systemImage: "checkmark").labelStyle(.titleAndIcon)
+                                        .font(.system(size: 12.5, weight: .medium)).foregroundStyle(p.accent)
+                                } else {
+                                    action("允许访问", accent: false, click: tool.requestAccess)
+                                }
+                            }
+                            SettingDivider()
+                            SettingLine(
+                                title: "允许第二站使用 HTTP",
+                                note: tool.settings.needsCMCCConsent
+                                    ? "目前仅限两个 SDTEC 网络，HTTP 可能泄露密码。"
+                                    : "仅限支持的校园网。网页可能被篡改，密码可能泄露。"
+                            ) {
+                                SwitchView(
+                                    label: "允许第二站使用 HTTP",
+                                    binding: Binding(
+                                        get: { tool.settings.allowHTTP },
+                                        set: { value in
+                                            if value { showRisk = true } else { tool.setHTTP(false) }
+                                        }), mini: true
+                                ).disabled(!tool.settings.hasAccount || tool.editingKeychain).testLocation(
+                                    "campus.http")
+                            }
+                            if tool.settings.needsCMCCConsent {
+                                SettingDivider()
+                                SettingLine(title: "CMCC 的第二站登录", note: "已支持自动检测，HTTP 登录需单独确认") {
+                                    action("允许 CMCC", accent: true) { showRisk = true }
+                                        .disabled(tool.editingKeychain)
+                                }
+                            }
+                            SettingDivider()
+                            SettingLine(title: "支持的网络", note: CampusLink.coverage) {
+                                if let diagnostics = tool.diagnostics {
+                                    action("网络诊断", accent: false, click: diagnostics.context.openDetails)
+                                        .help(diagnostics.campusHint)
+                                }
+                            }
+                        }
                     } else {
-                        action("允许访问", accent: false, click: tool.requestAccess)
-                    }
-                }
-                SettingDivider()
-                SettingLine(
-                    symbol: "lock.open", title: "允许第二站使用 HTTP",
-                    note: tool.settings.needsCMCCConsent
-                        ? "目前仅限两个 SDTEC 网络，HTTP 可能泄露密码。"
-                        : "仅限上方的校园网。网页可能被篡改，密码可能泄露。"
-                ) {
-                    SwitchView(
-                        label: "允许第二站使用 HTTP",
-                        binding: Binding(
-                            get: { tool.settings.allowHTTP },
-                            set: { value in
-                                if value { showRisk = true } else { tool.setHTTP(false) }
-                            }), mini: true
-                    ).disabled(!tool.settings.hasAccount || tool.editingKeychain)
-                }
-                if tool.settings.needsCMCCConsent {
-                    SettingDivider()
-                    SettingLine(symbol: "wifi", title: "CMCC 的第二站登录", note: "已支持自动检测，HTTP 登录需单独确认") {
-                        action("允许 CMCC", accent: true) { showRisk = true }
-                            .disabled(tool.editingKeychain)
-                    }
-                }
-            }
-            SettingsGroup(title: "连接时") {
-                SettingLine(
-                    symbol: "rectangle.connected.to.line.below", title: "设备满时清空在线设备",
-                    note: "第二站提示已满时，逐台下线并重登一次。其他设备会断网，保留设备绑定。"
-                ) {
-                    SwitchView(
-                        label: "设备满时清空在线设备",
-                        binding: Binding(get: { tool.settings.clearsFullList }, set: tool.setClearOnLimit),
-                        mini: true)
-                }
-                SettingDivider()
-                SettingLine(symbol: "macwindow", title: "收起系统认证窗口", note: "仅在自动登录运行时接管校园网认证") {
-                    SwitchView(
-                        label: "收起系统认证窗口", binding: Binding(get: { tool.settings.quiet }, set: tool.setQuiet),
-                        mini: true)
-                }
-                SettingDivider()
-                SettingLine(symbol: "menubar.rectangle", title: "菜单栏提示", note: "显示连接进度，成功后自动收起") {
-                    ToolActionGroup(spacing: 8) {
-                        SymbolButton(symbol: "play.circle", title: "预览连接动画", size: 28, fontSize: 16) {
-                            tool.banner.preview()
-                        }.disabled(tool.status.busy)
-                        SwitchView(
-                            label: "菜单栏提示",
-                            binding: Binding(get: { tool.settings.showBanner }, set: tool.setBanner), mini: true)
+                        SettingsGroup(title: "") {
+                            SettingLine(
+                                title: "设备满时清空在线设备",
+                                note: "第二站提示已满时，逐台下线并重登一次。其他设备会断网，保留设备绑定。"
+                            ) {
+                                SwitchView(
+                                    label: "设备满时清空在线设备",
+                                    binding: Binding(
+                                        get: { tool.settings.clearsFullList }, set: tool.setClearOnLimit),
+                                    mini: true
+                                ).testLocation("campus.clearOnLimit")
+                            }
+                            SettingDivider()
+                            SettingLine(title: "收起系统认证窗口", note: "仅在自动登录运行时接管校园网认证") {
+                                SwitchView(
+                                    label: "收起系统认证窗口",
+                                    binding: Binding(get: { tool.settings.quiet }, set: tool.setQuiet),
+                                    mini: true)
+                            }
+                            SettingDivider()
+                            SettingLine(title: "菜单栏提示", note: "显示连接进度，成功后自动收起") {
+                                ToolActionGroup(spacing: 8) {
+                                    SymbolButton(symbol: "play.circle", title: "预览连接动画", size: 28, fontSize: 16) {
+                                        tool.banner.preview()
+                                    }.disabled(tool.status.busy)
+                                    SwitchView(
+                                        label: "菜单栏提示",
+                                        binding: Binding(get: { tool.settings.showBanner }, set: tool.setBanner),
+                                        mini: true)
+                                }
+                            }
+                        }.id("campus.behavior")
                     }
                 }
             }
@@ -205,41 +268,28 @@ struct CampusDetailView: View {
         ToolActionButton(title: text, highlighted: accent, action: click)
     }
 
-    private var statusCard: some View {
+    private var status: some View {
         let warning = tool.status.summary.health == .needsAttention
-        return HStack(spacing: 15) {
-            ToolStatusIcon(symbol: tool.statusIcon, tint: warning ? p.warning : p.accent, size: 54)
-                .symbolEffect(
-                    .variableColor.iterative, options: .repeating, isActive: tool.status.busy && motion && visible
-                )
-            VStack(alignment: .leading, spacing: 6) {
-                Text(
-                    tool.status.busy
-                        ? (tool.isEnabled ? "正在连接校园网" : "正在检查校园网")
-                        : tool.status == .off ? "自动登录已关闭" : tool.status.summary.label
-                )
-                .font(.system(size: 16, weight: .semibold)).foregroundStyle(p.ink)
-                Text(tool.detailText).font(.system(size: 12.5)).foregroundStyle(p.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let date = tool.lastCheck, !tool.status.busy, tool.currentSSID != nil {
-                    HStack(spacing: 4) {
-                        Text("上次检测")
-                        Text(date, style: .time).monospacedDigit()
-                    }.font(.system(size: 11.5)).foregroundStyle(p.subtle)
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            if tool.authorized && !tool.status.busy {
+        let checked =
+            tool.currentSSID == nil
+            ? nil : tool.lastCheck.map { "上次检测 " + $0.formatted(date: .omitted, time: .shortened) }
+        return SettingLine(
+            title: tool.status.busy ? (tool.isEnabled ? "正在登录" : "正在检查") : tool.status.summary.label,
+            note: tool.status.busy ? nil : checked
+        ) {
+            if tool.status.busy {
+                ProgressView().controlSize(.small)
+            } else if tool.authorized {
                 ToolActionGroup(spacing: 5) {
                     if warning || tool.status == .detected(.first) || tool.status == .detected(.second) {
                         SymbolButton(symbol: "safari", title: "用默认浏览器手动登录", action: tool.manualLogin)
                     }
-                    action(tool.hasPendingAttempt && tool.isEnabled ? "重试" : "检查网络", accent: false) {
+                    action(tool.isEnabled ? "重试登录" : "检查校园网", accent: false) {
                         if tool.isEnabled { tool.retry() } else { tool.diagnose() }
                     }
                 }
             }
         }
-        .padding(.horizontal, 19).padding(.vertical, 17).tile(18)
     }
 }
 
@@ -252,14 +302,25 @@ struct CampusAccountSheet: View {
     var body: some View {
         let p = Palette(scheme)
         VStack(alignment: .leading, spacing: 17) {
-            Label("校园账号", systemImage: "person.badge.key")
-                .font(.system(size: 18, weight: .semibold)).foregroundStyle(p.ink)
-            Text("两站共用此账号。第一站选择「苏大网关」，第二站直接登录。密码只保存在本机钥匙串，工具箱不会读取 Firefox 的密码本。")
-                .font(.system(size: 13)).foregroundStyle(p.secondary).fixedSize(horizontal: false, vertical: true)
-            VStack(spacing: 11) {
-                TextField("校园账号", text: $name).textContentType(.username)
-                SecureField("密码", text: $password).textContentType(.password)
+            HStack(spacing: 12) {
+                PaneIcon(page: .tool("campus"), size: 38)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("校园账号").font(.headline)
+                    Text("用于统一认证和上网网关，密码只存入本机钥匙串。")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Grid(alignment: .trailing, horizontalSpacing: 10, verticalSpacing: 10) {
+                GridRow {
+                    Text("账号")
+                    TextField("校园账号", text: $name).textContentType(.username)
+                }
+                GridRow {
+                    Text("密码")
+                    SecureField("密码", text: $password).textContentType(.password)
+                }
             }.textFieldStyle(.roundedBorder).controlSize(.large).disabled(tool.editingKeychain)
+            SettingsNote("第一站选择「苏大网关」，第二站使用同一账号。不会读取浏览器中保存的密码。")
             if let message = tool.accountError { Text(message).font(.caption).foregroundStyle(p.danger) }
             HStack {
                 Spacer()

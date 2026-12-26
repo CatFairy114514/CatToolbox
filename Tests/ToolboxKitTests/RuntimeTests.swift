@@ -56,6 +56,27 @@ private let sample = ToolDescriptor(id: "sample", name: "测试", symbol: "timer
     #expect(reloaded.layout.order == ["extra", "sample"])
     #expect(reloaded.layout.visible == ["extra"])
 }
+@Test @MainActor func skippingPresentationDoesNotDisableOtherRefreshes() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let auth = ToolDescriptor(id: "campus", name: "认证", symbol: "wifi")
+    let registry = ToolRegistry(
+        registrations: [auth, sample].map { ToolRegistration($0, build: FixtureModule.init) },
+        root: dir, journal: ActivityJournal(directory: dir)
+    ) { _ in }
+    let first = try #require(registry.module("campus") as? FixtureModule)
+    let second = try #require(registry.module("sample") as? FixtureModule)
+    registry.start()
+    registry.refresh(.presentation, excluding: "campus")
+    #expect(first.calls == ["start"])
+    #expect(second.calls == ["start", "refresh"])
+    registry.refresh(.wake)
+    registry.refresh(.presentation)
+    await registry.stop()
+    #expect(first.calls == ["start", "refresh", "refresh", "stop"])
+    #expect(second.calls.count == first.calls.count + 1)
+}
+
 @Test @MainActor func cancelledPulseStaysStopped() async throws {
     let timer = ToolPulse()
     var ticks = 0

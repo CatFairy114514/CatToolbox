@@ -24,34 +24,43 @@ struct BrandGlyph: View {
     }
 }
 
+extension Destination {
+    fileprivate var trackKey: String {
+        if case .tool(let id) = self { return "tool." + id }
+        return key
+    }
+}
+
 private struct SidebarItem: View {
     let host: Host
     let destination: Destination
     let title: String
     let symbol: String
     var status: ToolSummary?
-    let idSpace: Namespace.ID
+    var grip = false
+    var rowHeight = SidebarLift.rowHeight
     @Environment(\.colorScheme) private var scheme
     @Environment(\.catMotion) private var animate
     var body: some View {
         let p = Palette(scheme)
         let selected = host.destination == destination
         Button {
-            guard !selected else { return }
-            host.destination = destination
+            if destination == .dashboard {
+                host.showOverview()
+            } else if !selected {
+                host.destination = destination
+            }
         } label: {
-            HStack(spacing: 11) {
-                Image(systemName: symbol)
-                    .symbolRenderingMode(.hierarchical)
-                    .symbolVariant(selected ? .fill : .none)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(selected ? p.accent : p.text)
-                    .frame(width: 19)
-                Text(title).font(.system(size: 13.5, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? p.ink : p.text)
+            HStack(spacing: 10) {
+                PaneIcon(page: destination, size: 21, fallback: symbol, selected: selected)
+                Text(title).font(.system(size: 13.5, weight: selected ? .medium : .regular))
+                    .foregroundStyle(p.ink)
                     .lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 1)
-                if let status, status.health == .needsAttention || status.health == .paused {
+                if grip {
+                    Image(systemName: "line.3.horizontal").font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(selected ? p.accent : p.secondary).accessibilityHidden(true)
+                } else if let status, status.health == .needsAttention || status.health == .paused {
                     Image(
                         systemName: status.health == .paused ? "pause.circle.fill" : "exclamationmark.circle.fill"
                     )
@@ -60,21 +69,159 @@ private struct SidebarItem: View {
                     .foregroundStyle(p.tone(status.health)).help(status.label)
                 }
             }
-            .padding(.horizontal, 12)
-            .frame(height: 38)
-            .contentShape(.capsule)
-            .background {
-                if selected {
-                    Capsule()
-                        .fill(p.accent.opacity(p.dark ? 0.16 : 0.105))
-                        .matchedGeometryEffect(id: "selection", in: idSpace)
+            .padding(.horizontal, 10)
+            .frame(height: rowHeight)
+            .contentShape(.rect(cornerRadius: 11))
+        }
+        .buttonStyle(Touchable(radius: 11, scale: 0.992))
+        .trackTarget(destination.trackKey)
+        .testLocation("sidebar." + destination.key)
+        .help(status.map { title + " · " + $0.label } ?? title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .animation(animate ? Motion.selection : nil, value: selected)
+    }
+}
+
+private struct SidebarTools: View {
+    let host: Host
+    let rowHeight: CGFloat
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let p = Palette(scheme)
+        VStack(alignment: .leading, spacing: 9) {
+            if host.arrangement == .custom {
+                CustomToolList(host: host)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: rowHeight - 22) {
+                            ForEach(host.toolGroups()) { group in
+                                VStack(alignment: .leading, spacing: rowHeight < 35 ? 1 : 2) {
+                                    Text(group.title).font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(p.secondary).padding(.horizontal, 12).padding(.bottom, 2)
+                                        .accessibilityAddTraits(.isHeader)
+                                    ForEach(group.tools, id: \.descriptor.id) { tool in
+                                        let d = tool.descriptor
+                                        SidebarItem(
+                                            host: host, destination: .tool(d.id), title: d.name,
+                                            symbol: d.symbol, status: tool.summary,
+                                            rowHeight: rowHeight
+                                        )
+                                        .id(d.id)
+                                        #if DEBUG
+                                            .onGeometryChange(for: CGRect.self) {
+                                                $0.frame(in: .scrollView(axis: .vertical))
+                                            } action: { rect in
+                                                if host.preview { host.fixtureSidebarFrames[d.id] = rect }
+                                            }
+                                        #endif
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .scrollIndicators(.hidden).scrollBounceBehavior(.basedOnSize)
+                    .modifier(OverflowEdges())
+                    #if DEBUG
+                        .onGeometryChange(for: CGFloat.self) {
+                            $0.size.height
+                        } action: { height in
+                            if host.preview { host.fixtureSidebarHeight = height }
+                        }
+                    #endif
+                    .onChange(of: host.destination, initial: true) { _, next in
+                        if case .tool(let id) = next { proxy.scrollTo(id) }
+                    }
                 }
             }
         }
-        .buttonStyle(Touchable(radius: 19, scale: 0.986))
-        .help(status.map { title + " · " + $0.label } ?? title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .animation(animate ? Motion.spring : nil, value: selected)
+    }
+}
+
+private struct CustomToolList: View {
+    let host: Host
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.catMotion) private var animate
+    @LocalState private var lift: SidebarLift?
+    @LocalState private var hover: Int?
+    @LocalState private var viewport = CGRect.zero
+    @LocalState private var position = ScrollPosition(idType: String.self)
+    private var p: Palette { Palette(scheme) }
+
+    var body: some View {
+        let modules = host.registry.orderedModules
+        VStack(alignment: .leading, spacing: 8) {
+            Text(lift == nil ? "长按拖动排序" : lift?.canDrop == false ? "松开取消" : "松开保存")
+                .font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 12)
+                .foregroundStyle(lift == nil ? p.secondary : lift?.canDrop == false ? p.warning : p.accent)
+            ScrollView(.vertical) {
+                VStack(spacing: SidebarLift.spacing) {
+                    ForEach(Array(modules.enumerated()), id: \.element.descriptor.id) { i, module in
+                        row(module, index: i).id(module.descriptor.id)
+                    }
+                }
+                .scrollTargetLayout()
+                .background(alignment: .top) {
+                    if let lift {
+                        Capsule().strokeBorder(
+                            p.accent.opacity(0.56), style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                        )
+                        .background(p.softBlue, in: .capsule)
+                        .frame(height: SidebarLift.rowHeight)
+                        .offset(y: CGFloat(lift.target) * SidebarLift.stride)
+                    }
+                }
+                .overlay {
+                    SidebarPointer(
+                        order: host.registry.layout.order, viewport: viewport,
+                        changed: { lift = $0 }, select: { host.destination = .tool($0) },
+                        commit: host.commitSidebarMove,
+                        scroll: { position.scrollTo(y: $0) }
+                    )
+                    .accessibilityHidden(true)
+                }
+                .onContinuousHover { phase in
+                    if case .active(let point) = phase {
+                        hover = SidebarLift.index(at: point.y, count: modules.count)
+                    } else {
+                        hover = nil
+                    }
+                }
+            }
+            .scrollIndicators(.hidden).scrollBounceBehavior(.basedOnSize)
+            .scrollPosition($position)
+            .onScrollGeometryChange(for: CGRect.self) {
+                $0.visibleRect
+            } action: { _, rect in
+                viewport = rect
+            }
+            .onChange(of: host.destination, initial: true) { _, next in
+                if case .tool(let id) = next { position.scrollTo(id: id) }
+            }
+        }
+    }
+
+    private func row(_ module: any ToolboxModule, index: Int) -> some View {
+        let d = module.descriptor
+        let held = lift?.source == index
+        return SidebarItem(
+            host: host, destination: .tool(d.id), title: d.name, symbol: d.symbol,
+            status: module.summary, grip: held || (lift == nil && index == hover)
+        )
+        .background {
+            if held {
+                Capsule().fill(p.chrome).overlay(Capsule().strokeBorder(p.accent.opacity(0.55), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.18), radius: 5, y: 2)
+            }
+        }
+        .offset(y: lift?.offset(for: index) ?? 0)
+        .opacity(held && lift?.canDrop == false ? 0.55 : 1)
+        .zIndex(held ? 1 : 0)
+        .animation(animate && !held && lift != nil ? Motion.quick : nil, value: lift?.target)
+        .accessibilityHint("长按后上下拖动排序，按 Escape 取消")
+        .accessibilityAction(named: "上移") { host.shiftTool(d.id, by: -1) }
+        .accessibilityAction(named: "下移") { host.shiftTool(d.id, by: 1) }
     }
 }
 
@@ -82,236 +229,226 @@ private struct SidebarItem: View {
 /// No overlay, material or custom-drawn traffic light is needed in its content.
 struct Sidebar: View {
     let host: Host
-    @Namespace private var tools
-    @Namespace private var navigation
+    @FocusState private var focused: Bool
+    @LocalState private var groupedRowHeight = SidebarLift.rowHeight
     @Environment(\.colorScheme) private var scheme
+
     var body: some View {
-        let p = Palette(scheme)
         CatSurface(host: host, visible: host.windowVisible) {
+            let rowHeight = host.arrangement == .categories ? groupedRowHeight : SidebarLift.rowHeight
+            let compact = rowHeight < SidebarLift.rowHeight
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 10) {
-                    BrandGlyph(size: 34)
-                    Text(Host.name)
-                        .font(.system(size: 16.5, weight: .semibold, design: .rounded))
-                        .singleLine().tracking(-0.35).minimumScaleFactor(0.90)
-                }
-                .padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 28)
-                Text("工具")
-                    .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(p.secondary)
-                    .padding(.leading, 13).padding(.bottom, 8)
-                ScrollViewReader { proxy in
-                    ScrollView(.vertical) {
-                        VStack(spacing: 3) {
-                            ForEach(host.registry.orderedModules, id: \.descriptor.id) { item in
-                                let d = item.descriptor
-                                SidebarItem(
-                                    host: host, destination: .tool(d.id), title: d.name, symbol: d.symbol,
-                                    status: item.summary, idSpace: tools
-                                )
-                                .id(d.id)
-                            }
-                        }
-                    }
-                    .scrollIndicators(.hidden).scrollBounceBehavior(.basedOnSize)
-                    .onChange(of: host.destination, initial: true) { _, next in
-                        if case .tool(let id) = next { proxy.scrollTo(id) }
-                    }
-                }
-                Spacer(minLength: 14)
-                Hairline().padding(.horizontal, 11).padding(.bottom, 11)
-                VStack(spacing: 3) {
+                searchBar.padding(.horizontal, 2).padding(.top, 6).padding(.bottom, compact ? 8 : 14)
+                if host.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    SidebarItem(
+                        host: host, destination: .dashboard, title: "仪表盘",
+                        symbol: "waveform.path.ecg", rowHeight: rowHeight
+                    ).padding(.bottom, compact ? 5 : 15)
+                    SidebarTools(host: host, rowHeight: rowHeight).trackTarget("viewport")
+                    Spacer(minLength: 8)
+                    Hairline().padding(.horizontal, 10).padding(.bottom, compact ? 4 : 7)
                     SidebarItem(
                         host: host, destination: .activity, title: "活动记录",
-                        symbol: "clock.arrow.circlepath", idSpace: navigation)
+                        symbol: "clock.arrow.circlepath", rowHeight: rowHeight)
                     SidebarItem(
-                        host: host, destination: .settings, title: "设置", symbol: "gearshape", idSpace: navigation)
+                        host: host, destination: .settings, title: "设置", symbol: "gearshape",
+                        rowHeight: rowHeight)
+                    HStack {
+                        ToolArrangementPicker(host: host, compact: true)
+                        Spacer(minLength: 4)
+                        ScreenOffButton(host: host, height: 30).disabled(host.previewingSystem).testLocation(
+                            "sidebar.off")
+                    }.padding(.horizontal, 8).padding(.top, compact ? 4 : 9)
+                } else {
+                    searchResults
                 }
             }
-            .padding(.horizontal, 12).padding(.bottom, 16)
+            .padding(.horizontal, 11).padding(.bottom, compact ? 10 : 15)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .trackSelection(host.destination.trackKey, style: .sidebar)
+            // Grow the nine navigation rows and the gaps between groups as space
+            // becomes available. Dragging in custom order always uses its own geometry.
+            .onGeometryChange(for: CGFloat.self) { area in
+                min(SidebarLift.rowHeight, max(31, 31 + floor((area.size.height - 460) / 18)))
+            } action: {
+                groupedRowHeight = $0
+            }
         }
+        .onChange(of: host.searchRequests) { _, _ in focused = true }
+        .onChange(of: host.destination) { _, _ in focused = false }
+    }
+
+    private var searchBar: some View {
+        let p = Palette(scheme)
+        return HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").accessibilityHidden(true)
+            TextField("搜索", text: Binding(get: { host.searchText }, set: { host.searchText = $0 }))
+                .textFieldStyle(.plain).focused($focused).focusEffectDisabled()
+                .foregroundStyle(p.ink)
+                .onSubmit { if let match = host.matches.first { choose(match) } }
+                .onExitCommand {
+                    host.searchText = ""
+                    focused = false
+                }
+                .accessibilityLabel("搜索工具和设置")
+            if !host.searchText.isEmpty {
+                Button {
+                    host.searchText = ""
+                    focused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                }.buttonStyle(.plain).accessibilityLabel("清除搜索")
+            }
+        }.font(.system(size: 13)).foregroundStyle(p.secondary)
+            .padding(.horizontal, 10).frame(height: 31)
+            .background(p.chip, in: .capsule)
+            .overlay(Capsule().strokeBorder(p.border, lineWidth: 0.7))
+            .contentShape(.capsule).onTapGesture { focused = true }
+            .testLocation("sidebar.search")
+    }
+
+    private func choose(_ item: SettingsMatch) {
+        focused = false
+        host.follow(item)
+    }
+
+    private var searchResults: some View {
+        let matches = host.matches
+        return ScrollView {
+            if matches.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").font(.title2)
+                    Text("未找到相关设置")
+                }.foregroundStyle(.secondary).padding(.top, 38)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(matches) { item in
+                        Button {
+                            choose(item)
+                        } label: {
+                            HStack(spacing: 10) {
+                                PaneIcon(page: item.page)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.title).font(.body).singleLine()
+                                    if let hint = item.hint {
+                                        Text(hint).font(.caption).foregroundStyle(.secondary).singleLine()
+                                    }
+                                }
+                            }.padding(9).frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
+                        }.buttonStyle(Touchable(radius: 10)).testLocation("result." + item.page.key)
+                    }
+                }
+            }
+        }.scrollBounceBehavior(.basedOnSize)
     }
 }
 
 struct WindowWash: View {
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceTransparency) private var solid
     var body: some View {
-        let p = Palette(scheme)
-        ZStack {
-            p.window
-            if !solid {
-                LinearGradient(
-                    colors: [p.blue.opacity(p.dark ? 0.070 : 0.064), .clear, Color.indigo.opacity(0.025)],
-                    startPoint: .top, endPoint: .bottom)
-                EllipticalGradient(
-                    colors: [p.blue.opacity(p.dark ? 0.24 : 0.15), .clear],
-                    center: UnitPoint(x: 0.025, y: 0.05), startRadiusFraction: 0, endRadiusFraction: 0.49)
-                EllipticalGradient(
-                    colors: [Color(rgb: 0x8589e9).opacity(p.dark ? 0.10 : 0.07), .clear],
-                    center: UnitPoint(x: 0.96, y: 0.04), startRadiusFraction: 0, endRadiusFraction: 0.52)
-            }
-        }.allowsHitTesting(false)
+        Color(rgb: scheme == .dark ? 0x1d1d1f : 0xf5f5f7).allowsHitTesting(false)
     }
 }
 
 struct ToolboxWindow: View {
     let host: Host
+    @LocalState private var state = WindowAtmosphere()
     @Environment(\.accessibilityReduceMotion) private var reduce
     @Environment(\.catStaticPreview) private var still
+    private var animate: Bool { host.motionEnabled(visible: host.windowVisible, reduce: reduce, still: still) }
     var body: some View {
-        let animate = host.preferences.animate && !reduce && !still && host.windowVisible
         CatSurface(host: host, visible: host.windowVisible) {
             GeometryReader { area in
-                let inset = ToolMetrics.detailInset(for: area.size.width)
                 ZStack(alignment: .top) {
-                    ScrollView(.vertical) {
-                        page
-                            .frame(maxWidth: ToolMetrics.detailWidth, alignment: .topLeading)
-                            .padding(.horizontal, inset)
-                            .padding(.top, 10).padding(.bottom, 28)
-                            .frame(maxWidth: .infinity, alignment: .top)
-                    }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .id(host.destination)
-                    .transition(
-                        animate
-                            ? .asymmetric(
-                                insertion: .opacity.combined(with: .offset(y: 5)).animation(Motion.page),
-                                removal: .opacity.animation(Motion.outgoing)) : .identity)
+                    DestinationPage(host: host, destination: host.destination, size: area.size)
+                        .id(host.destination)
+                        .transition(animate ? Motion.pane : .identity)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .animation(animate ? Motion.page : nil, value: host.destination)
                 .clipped()
-                .animation(animate ? Motion.quick : nil, value: host.destination)
             }
-            .background { WindowWash().ignoresSafeArea() }
+            .environment(\.atmosphere, state)
+            .background {
+                WindowBackdrop(destination: host.destination, state: state).ignoresSafeArea()
+            }
+            .onChange(of: host.destination) { _, _ in
+                state.scroll = 0
+                state.response = 0
+                state.pointer = 0
+            }
         }
     }
+}
+
+/// Pin a departing view to the destination it was built for. Only the new page
+/// may receive an action, a search request, or foreground refreshes.
+private struct DestinationPage: View {
+    let host: Host
+    let destination: Destination
+    let size: CGSize
+    @Environment(\.atmosphere) private var atmosphere
+    private var current: Bool { host.destination == destination }
+    var body: some View {
+        Group {
+            if destination == .dashboard {
+                DashboardView(host: host, size: size, monitor: false)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Color.clear.frame(height: 0).id("top")
+                            page.environment(\.inSettings, true)
+                                .environment(
+                                    \.paneWidth,
+                                    min(
+                                        ToolMetrics.detailWidth,
+                                        size.width - 2 * ToolMetrics.detailInset(for: size.width)))
+                        }
+                        .frame(maxWidth: ToolMetrics.detailWidth, alignment: .topLeading)
+                        .padding(.horizontal, ToolMetrics.detailInset(for: size.width))
+                        .padding(.top, 14).padding(.bottom, 30)
+                        .frame(maxWidth: .infinity, alignment: .top)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .onScrollGeometryChange(for: CGFloat.self) { scroll in
+                        min(320, max(0, scroll.contentOffset.y + scroll.contentInsets.top))
+                    } action: { _, y in
+                        if current { atmosphere?.scroll = y }
+                    }
+                    .environment(\.settingsFocus, current ? host.settingsFocus : nil)
+                    .task(id: host.settingsFocus) {
+                        guard current, let request = host.settingsFocus else { return }
+                        await Task.yield()
+                        guard current, host.settingsFocus == request && !Task.isCancelled else { return }
+                        proxy.scrollTo(request.section, anchor: .top)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .allowsHitTesting(current)
+        .accessibilityHidden(!current)
+        .environment(\.contentVisible, current && host.windowVisible)
+        .transaction { transaction in
+            if !current {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+        }
+    }
+
     @ViewBuilder private var page: some View {
-        switch host.destination {
+        switch destination {
+        case .dashboard: EmptyView()
         case .settings: SettingsPane(host: host)
         case .activity: ActivityPane(host: host)
         case .tool(let id):
-            if let module = host.registry.module(id) { module.detailView() }
-        }
-    }
-}
-
-private struct ToolSurface: View {
-    let tool: any ToolboxModule
-    var body: some View { tool.quickView() }
-}
-
-private struct ScrollShadows: OptionSet {
-    let rawValue: Int
-    static let above = Self(rawValue: 1)
-    static let below = Self(rawValue: 2)
-    init(rawValue: Int) { self.rawValue = rawValue }
-    init(_ geometry: ScrollGeometry) {
-        var directions: Self = []
-        if geometry.visibleRect.minY > 1 { directions.insert(.above) }
-        if geometry.visibleRect.maxY + 1 < geometry.contentSize.height { directions.insert(.below) }
-        self = directions
-    }
-}
-
-/// Only the cards scroll. The header and footer remain operable on small displays.
-struct QuickPanel: View {
-    let host: Host
-    let availableHeight: CGFloat
-    @Environment(\.accessibilityReduceTransparency) private var solid
-    @Environment(\.colorScheme) private var scheme
-    private var p: Palette { Palette(scheme) }
-    @LocalState private var edges: ScrollShadows = []
-    var body: some View {
-        let viewport = ToolMetrics.quickViewport(available: availableHeight)
-        CatSurface(host: host, visible: host.popoverVisible) {
-            VStack(spacing: 0) {
-                header
-                ViewThatFits(in: .vertical) {
-                    cards.fixedSize(horizontal: false, vertical: true)
-                    ScrollView(.vertical) {
-                        cards.padding(.vertical, 2)
-                    }
-                    .scrollIndicators(.automatic)
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(height: viewport)
-                    .onScrollGeometryChange(for: ScrollShadows.self) { geometry in
-                        ScrollShadows(geometry)
-                    } action: { _, changed in
-                        edges = changed
-                    }
-                    .mask {
-                        VStack(spacing: 0) {
-                            LinearGradient(
-                                colors: [edges.contains(.above) ? .clear : .white, .white],
-                                startPoint: .top, endPoint: .bottom
-                            ).frame(height: 20)
-                            Color.white
-                            LinearGradient(
-                                colors: [.white, edges.contains(.below) ? .clear : .white],
-                                startPoint: .top, endPoint: .bottom
-                            ).frame(height: 22)
-                        }
-                    }
-                }
-                .frame(maxHeight: viewport)
-                .fixedSize(horizontal: false, vertical: true)
-                footer
-            }
-            .padding(.horizontal, ToolMetrics.quickInset)
-            .frame(width: ToolMetrics.quickWidth)
-            .background {
-                ZStack {
-                    p.window.opacity(solid ? 1 : (p.dark ? 0.50 : 0.55))
-                    if !solid {
-                        EllipticalGradient(
-                            colors: [p.blue.opacity(p.dark ? 0.10 : 0.065), .clear],
-                            center: .topLeading, startRadiusFraction: 0, endRadiusFraction: 0.72)
-                    }
-                }.ignoresSafeArea().allowsHitTesting(false)
-            }
-        }
-    }
-    private var header: some View {
-        HStack(spacing: 9) {
-            BrandGlyph(size: 28)
-            Text(Host.name)
-                .font(.system(size: 15, weight: .semibold, design: .rounded)).tracking(-0.3)
-            Spacer()
-            SymbolButton(symbol: "gearshape", title: "设置", size: 30, fontSize: 15) { host.show(.settings) }
-                .liquid(Circle())
-        }.padding(.leading, 5).padding(.trailing, 3)
-            .frame(height: ToolMetrics.quickHeader)
-    }
-    private var footer: some View {
-        HStack(spacing: 5) {
-            ToolActionButton(title: "打开工具箱", symbol: "arrow.up.right.square", compact: false) {
-                host.show(nil)
-            }
-            Spacer()
-            SymbolButton(symbol: "clock.arrow.circlepath", title: "活动记录", size: 31, fontSize: 14.5) {
-                host.show(.activity)
-            }
-            SymbolButton(symbol: "power", title: "退出 Cat的工具箱", size: 31, fontSize: 14.5) {
-                host.shouldQuit()
-            }
-        }.padding(.horizontal, 3).frame(height: ToolMetrics.quickFooter)
-    }
-
-    @ViewBuilder private var cards: some View {
-        let modules = host.registry.quickModules
-        if modules.isEmpty {
-            VStack(spacing: 11) {
-                Image(systemName: "pin.slash").font(.system(size: 20, weight: .regular)).foregroundStyle(
-                    p.secondary)
-                Text("未固定任何工具").font(.system(size: 14, weight: .medium))
-                ToolActionButton(title: "管理快捷工具", highlighted: true, compact: true) { host.show(.settings) }
-            }.frame(maxWidth: .infinity, minHeight: 132).tile()
-        } else {
-            VStack(spacing: 11) {
-                ForEach(modules, id: \.descriptor.id) { module in
-                    ToolSurface(tool: module)
+            if let module = host.registry.module(id) {
+                VStack(alignment: .leading, spacing: 12) {
+                    module.detailView()
+                        .environment(\.readOnlySettings, host.previewingSystem && id == CampusTool.info.id)
+                    ToolConnections(host: host, source: id)
                 }
             }
         }

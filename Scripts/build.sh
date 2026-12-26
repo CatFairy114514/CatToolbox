@@ -22,23 +22,31 @@ mkdir -p "$stage/Contents/MacOS" "$stage/Contents/Resources"
 cp "$bin/CatToolbox" "$stage/Contents/MacOS/CatToolbox"
 cp Resources/Info.plist "$stage/Contents/Info.plist"
 cp Resources/CatToolbox.icns "$stage/Contents/Resources/"
+/usr/bin/plutil -lint Resources/PrivacyInfo.xcprivacy
+cp Resources/PrivacyInfo.xcprivacy "$stage/Contents/Resources/"
 if [[ "$cfg" == debug ]]; then
     /usr/bin/plutil -replace CFBundleIdentifier -string local.fairycat.CatToolbox.preview "$stage/Contents/Info.plist"
     /usr/bin/plutil -replace CFBundleDisplayName -string "$label" "$stage/Contents/Info.plist"
     /usr/bin/plutil -replace CFBundleName -string "$label" "$stage/Contents/Info.plist"
+    if [[ "${CAT_PREVIEW_SETTINGS:-0}" == 1 ]]; then
+        /usr/bin/plutil -replace CatPreviewSettingsFirst -bool true "$stage/Contents/Info.plist"
+    fi
 fi
 /usr/bin/plutil -lint "$stage/Contents/Info.plist"
 if [[ "$cfg" == release ]]; then
     source Scripts/release-signing.sh
     source Scripts/campus-vault.sh
+    source Scripts/network-order.sh
     if [[ "$catSigningIdentity" != - ]]; then
         install_cat_vault_resource "$stage"
+        install_cat_network_resource "$stage" "$tmp"
     else
         print -u2 '当前未设置本机签名，校园账号功能不可用。请先运行 /usr/bin/python3 -I -B Scripts/setup-local-signing.py。'
     fi
     /usr/bin/codesign --force --options runtime --sign "$catSigningIdentity" --timestamp=none "$stage"
     verify_cat_release_identity "$stage"
     verify_cat_vault_update "$stage"
+    verify_cat_network_service "$stage"
 else
     /usr/bin/codesign --force --sign - --timestamp=none "$stage"
 fi

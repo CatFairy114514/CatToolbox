@@ -9,53 +9,77 @@ struct SettingsPane: View {
     @Environment(\.catMotion) private var motion
     private var p: Palette { Palette(scheme) }
     var body: some View {
-        ToolPage(title: "设置") {
-            Text("版本 \(host.version)")
-                .font(.system(size: 12, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(p.secondary)
-        } content: {
-            AppearancePicker(host: host)
-            SettingsGroup(title: "通用") {
-                SettingLine(symbol: "power", title: "登录时自动启动", note: host.login.hint, height: 49) {
-                    if host.login.needsApproval {
-                        Button("查看登录项") { SMAppService.openSystemSettingsLoginItems() }.buttonStyle(.link)
-                    } else {
-                        SwitchView(
-                            label: "登录时自动启动", binding: Binding(get: { host.login.enabled }, set: host.setLogin),
-                            mini: true)
+        SettingsBody {
+            VStack(spacing: 11) {
+                AppearancePicker(host: host)
+                ToolSections([
+                    ToolSection("settings.general", "通用", targets: ["settings.monitor"]),
+                    ToolSection("settings.order", "菜单栏与排列"),
+                    ToolSection("settings.about", "关于"),
+                ]) { section in
+                    switch section {
+                    case "settings.general":
+                        SettingsGroup(title: "") {
+                            SettingLine(title: "登录时自动启动", note: host.login.hint) {
+                                if host.login.needsApproval {
+                                    Button("查看登录项") { SMAppService.openSystemSettingsLoginItems() }.buttonStyle(
+                                        .link)
+                                } else {
+                                    SwitchView(
+                                        label: "登录时自动启动",
+                                        binding: Binding(get: { host.login.enabled }, set: host.setLogin),
+                                        mini: true)
+                                }
+                            }
+                            SettingDivider()
+                            SettingLine(
+                                title: "界面动效", note: reduceMotion ? "已遵循系统的「减弱动态效果」设置。" : nil,
+                                height: 42
+                            ) {
+                                SwitchView(
+                                    label: "界面动效",
+                                    binding: Binding(get: { host.preferences.animate }, set: host.setAnimate),
+                                    mini: true)
+                            }.help("同时遵循系统的「减弱动态效果」设置")
+                            SettingDivider()
+                            SettingLine(title: "在仪表盘隐藏进程名称", note: "资源预警的记录单独管理。") {
+                                SwitchView(
+                                    label: "隐藏进程名称",
+                                    binding: Binding(
+                                        get: { host.dashboard.hideProcessNames }, set: host.setProcessPrivacy)
+                                )
+                                .testLocation("settings.privacy")
+                            }
+                        }.id("settings.monitor")
+                    case "settings.order":
+                        quickModules.id("settings.order")
+                    default:
+                        SettingsGroup(title: "") {
+                            HStack(spacing: 10) {
+                                BrandGlyph(size: 34)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(Host.name).font(.body.weight(.medium))
+                                    Text("版本 \(host.version) · 关窗后仍在菜单栏运行").font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 6)
+                                ToolActionButton(title: "退出工具箱") { host.shouldQuit() }
+                                    .help("退出时将尝试恢复由工具箱暂停的同步")
+                            }.padding(ToolMetrics.rowInset)
+                        }.id("settings.about")
                     }
                 }
-                SettingDivider()
-                SettingLine(
-                    symbol: "waveform.path", title: "界面动效", note: reduceMotion ? "已遵循系统的「减弱动态效果」设置。" : nil,
-                    height: 49
-                ) {
-                    SwitchView(
-                        label: "界面动效", binding: Binding(get: { host.preferences.animate }, set: host.setAnimate),
-                        mini: true)
-                }.help("同时遵循系统的「减弱动态效果」设置")
             }
-            quickModules
             if host.settingsFailed { Text("当前偏好暂时无法保存。").foregroundStyle(p.warning) }
-            Hairline().padding(.top, 2)
-            HStack(spacing: 10) {
-                Image(systemName: "menubar.rectangle").font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(p.secondary).accessibilityHidden(true)
-                Text("关闭窗口后，工具箱仍在菜单栏运行。")
-                    .foregroundStyle(p.secondary).font(.system(size: 12.5))
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 6)
-                ToolActionButton(title: "退出工具箱") { host.shouldQuit() }
-                    .help("退出时将尝试恢复由工具箱暂停的同步")
-            }.padding(.horizontal, 4)
         }.onAppear { host.login.refresh() }
     }
     private var quickModules: some View {
-        let modules = host.registry.orderedModules
+        let groups = host.toolGroups()
+        let modules = groups.flatMap(\.tools)
+
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                ToolSectionTitle(title: "菜单栏快捷工具")
+                ToolSectionTitle(title: "显示在菜单栏")
                 Spacer(minLength: 6)
                 Text("已显示 \(host.registry.quickModules.count) / \(modules.count)")
                     .font(.system(size: 12, design: .rounded))
@@ -64,16 +88,22 @@ struct SettingsPane: View {
                     .animation(motion ? Motion.quick : nil, value: host.registry.quickModules.count)
             }.padding(.horizontal, 4)
             VStack(spacing: 0) {
+                SettingLine(title: "工具排列") {
+                    SlidingPicker(
+                        label: "工具排列", options: ToolArrangement.allCases,
+                        selection: Binding(get: { host.arrangement }, set: host.setArrangement),
+                        width: 148, name: { $0.title })
+                }
+                SettingDivider()
                 ForEach(Array(modules.enumerated()), id: \.element.descriptor.id) { index, module in
                     let id = module.descriptor.id
                     VStack(spacing: 0) {
                         if index != 0 { SettingDivider() }
-                        SettingLine(
-                            symbol: module.descriptor.symbol, title: module.descriptor.name, height: 52,
-                            symbolAccent: host.registry.layout.visible.contains(id)
-                        ) {
+                        HStack(spacing: 10) {
+                            Text(module.descriptor.name).singleLine()
+                            Spacer(minLength: 0)
                             HStack(spacing: 3) {
-                                if modules.count > 1 {
+                                if host.arrangement == .custom && modules.count > 1 {
                                     SymbolButton(
                                         symbol: "chevron.up", title: "上移 \(module.descriptor.name)", size: 26,
                                         fontSize: 12
@@ -92,20 +122,25 @@ struct SettingsPane: View {
                                     label: "在菜单栏显示\(module.descriptor.name)",
                                     binding: Binding(
                                         get: { host.registry.layout.visible.contains(id) },
-                                        set: { host.togglePin(id, value: $0) }), mini: true)
+                                        set: { host.togglePin(id, value: $0) }), mini: true
+                                )
+                                .testLocation("pin." + id)
                             }
-                        }
+                        }.padding(.horizontal, ToolMetrics.rowInset).frame(minHeight: 42)
                     }
                 }
             }.tile()
-            Text(modules.count > 1 ? "使用上下箭头排序。隐藏工具后，后台任务仍会运行。" : "隐藏工具后，后台任务仍会运行。")
-                .font(.system(size: 12)).foregroundStyle(p.secondary)
-                .fixedSize(horizontal: false, vertical: true).padding(.leading, 4)
+            Text(
+                host.arrangement == .custom
+                    ? "在侧栏长按拖动，或使用上方箭头排序。隐藏工具后，后台任务仍会运行。" : "开关只控制菜单栏显示。切换为自定义，可以恢复原有排序。"
+            )
+            .font(.system(size: 12)).foregroundStyle(p.secondary)
+            .fixedSize(horizontal: false, vertical: true).padding(.leading, 4)
         }
     }
     private func shift(_ id: String, by direction: Int) {
         withAnimation(motion ? Motion.focus : nil) {
-            host.registry.move(id, by: direction)
+            host.shiftTool(id, by: direction)
         }
     }
 }
@@ -115,36 +150,46 @@ struct ActivityPane: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.catMotion) private var motion
     @LocalState private var confirmClear = false
-    @LocalState private var filter = ""
+    private var filter: String { host.activitySource }
     private var p: Palette { Palette(scheme) }
     var body: some View {
         let items = host.journal.items.filter { filter.isEmpty || $0.source == filter }
         let calendar = Calendar.autoupdatingCurrent
         let groups = Dictionary(grouping: items, by: { calendar.startOfDay(for: $0.time) })
         let days = groups.keys.sorted(by: >)
-        ToolPage(title: "活动记录", subtitle: "仅在本机保留最近 150 条，不记录剪贴板内容。") {
-            ToolActionGroup {
+        SettingsBody {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("\(items.count) 条记录")
+                        .font(.system(size: 30, weight: .semibold)).monospacedDigit()
+                        .contentTransition(.numericText()).accessibilityAddTraits(.isHeader)
+                    Text("仅保留最近 150 条，不记录剪贴板内容。")
+                        .foregroundStyle(.secondary).font(.system(size: 12)).fixedSize(
+                            horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
                 ActionMenu(
                     title: filter.isEmpty ? "全部工具" : (host.registry.module(filter)?.descriptor.name ?? "工具箱"),
                     symbol: "line.3.horizontal.decrease", small: false, glass: true, maxLabelWidth: 122
                 ) {
-                    Button("全部工具") { filter = "" }
+                    Button("全部工具") { host.activitySource = "" }
                     Divider()
-                    Button("工具箱") { filter = "host" }
-                    ForEach(host.registry.modules, id: \.descriptor.id) { module in
-                        Button(module.descriptor.name) { filter = module.descriptor.id }
+                    Button("工具箱") { host.activitySource = "host" }
+                    ForEach(host.arrangedTools, id: \.descriptor.id) { module in
+                        Button(module.descriptor.name) { host.activitySource = module.descriptor.id }
                     }
                 }
                 SymbolButton(symbol: "trash", title: "清空活动记录", size: 32, fontSize: 13.5) { confirmClear = true }
                     .liquid(Circle()).disabled(host.journal.items.isEmpty)
-            }
-        } content: {
+            }.padding(.vertical, 18).padding(.horizontal, 4)
             if host.journal.writeFailed {
                 Text("记录暂时只在内存中，未能保存到磁盘。").font(.callout).foregroundStyle(p.warning)
             }
             if items.isEmpty {
                 VStack(spacing: 12) {
-                    ToolStatusIcon(symbol: "clock.arrow.circlepath", tint: p.accent, size: 56)
+                    Image(systemName: "clock.arrow.circlepath").font(.system(size: 28)).foregroundStyle(
+                        .secondary
+                    ).accessibilityHidden(true)
                     Text("暂无记录").font(.system(size: 15, weight: .medium))
                     Text("工具的状态变化会显示在这里。")
                         .font(.system(size: 12.5)).foregroundStyle(p.secondary)
@@ -159,7 +204,10 @@ struct ActivityPane: View {
                             LazyVStack(spacing: 0) {
                                 ForEach(dayItems) { item in
                                     VStack(spacing: 0) {
-                                        if item.id != dayItems.first?.id { Hairline().padding(.leading, 60) }
+                                        if item.id != dayItems.first?.id {
+                                            Hairline().padding(.leading, 48).padding(
+                                                .trailing, ToolMetrics.rowInset)
+                                        }
                                         row(item)
                                     }
                                 }
@@ -169,6 +217,7 @@ struct ActivityPane: View {
                 }
             }
         }
+        .animation(motion ? Motion.focus : nil, value: filter)
         .alert("清空全部活动记录？", isPresented: $confirmClear) {
             Button("取消", role: .cancel) {}
             Button("清空", role: .destructive) { host.journal.clear() }
@@ -182,16 +231,17 @@ struct ActivityPane: View {
         return date.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh-Hans-CN")))
     }
     private func row(_ item: Activity) -> some View {
-        let tint = item.kind == .warning ? p.warning : item.kind == .info ? p.secondary : p.accent
+        let tint = item.kind == .warning ? p.warning : p.secondary
         return HStack(spacing: 12) {
             Image(systemName: symbol(item.kind)).font(.system(size: 13, weight: .medium))
                 .foregroundStyle(tint)
-                .frame(width: 31, height: 31).background(tint.opacity(0.115), in: Circle())
+                .frame(width: 19, height: 23)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 5) {
-                Text(item.message).font(.system(size: 13.5, weight: .medium)).fixedSize(
+                Text(item.message).font(.body).fixedSize(
                     horizontal: false, vertical: true)
-                Text(item.title).font(.system(size: 11.75)).foregroundStyle(p.secondary)
+                Text(host.registry.module(item.source)?.descriptor.name ?? item.title).font(.system(size: 11.75))
+                    .foregroundStyle(p.secondary)
             }
             Spacer(minLength: 6)
             Text(
@@ -200,11 +250,11 @@ struct ActivityPane: View {
             )
             .font(.system(size: 12, design: .rounded)).monospacedDigit()
             .foregroundStyle(p.secondary).fixedSize()
-        }.padding(.horizontal, 17).padding(.vertical, 13)
+        }.padding(.horizontal, ToolMetrics.rowInset).padding(.vertical, 12)
     }
     private func symbol(_ kind: Activity.Kind) -> String {
         switch kind {
-        case .info: "info"
+        case .info: "info.circle"
         case .warning: "exclamationmark.triangle"
         case .resumed: "play.fill"
         case .paused: "pause.fill"

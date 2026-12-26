@@ -27,3 +27,11 @@ __pycache__/
 *.log
 *.har
 *.pcap*
+
+# 本机验证材料与界面试稿
+.project-trail/
+Artifacts/界面试稿/
+Artifacts/*.md
+Docs/资源预警实测/
+*.xcresult/
+*.profraw

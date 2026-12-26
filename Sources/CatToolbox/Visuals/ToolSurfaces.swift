@@ -26,7 +26,6 @@ struct ToolQuickCard<Trailing: View, Content: View>: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, 13).padding(.bottom, 11).padding(.horizontal, 15)
-        .tile(19)
     }
 }
 
@@ -53,26 +52,43 @@ struct ToolActionButton: View {
     var highlighted = false
     var compact = false
     let action: () -> Void
+    @Environment(\.inSettings) private var inSettings
     @Environment(\.colorScheme) private var scheme
     var body: some View {
         let p = Palette(scheme)
-        Button(action: action) {
-            HStack(spacing: 6) {
-                if let symbol {
-                    Image(systemName: symbol)
-                        .font(.system(size: compact ? 10.5 : 11.5, weight: .semibold))
-                        .accessibilityHidden(true)
+        if inSettings {
+            Button(action: action) {
+                HStack(spacing: 5) {
+                    if let symbol {
+                        Image(systemName: symbol).font(.system(size: compact ? 10.5 : 11.5, weight: .medium))
+                    }
+                    Text(title).font(.system(size: compact ? 12 : 13, weight: .medium)).singleLine()
                 }
-                Text(title).font(.system(size: compact ? 12 : 12.75, weight: .medium)).singleLine()
+                .foregroundStyle(highlighted ? p.accent : p.text)
+                .padding(.horizontal, compact ? 11 : 15).frame(height: compact ? 27 : 31)
+                .fixedSize().contentShape(.capsule)
             }
-            .foregroundStyle(highlighted ? p.accent : p.text)
-            .padding(.horizontal, compact ? 11 : 14)
-            .frame(height: compact ? 28 : 32)
-            .contentShape(.capsule)
-            .liquid(Capsule(style: .circular), tinted: highlighted)
+            .buttonStyle(Touchable(radius: 16, resting: highlighted ? p.softBlue : p.chip))
+            .accessibilityLabel(title)
+        } else {
+            Button(action: action) {
+                HStack(spacing: 6) {
+                    if let symbol {
+                        Image(systemName: symbol)
+                            .font(.system(size: compact ? 10.5 : 11.5, weight: .semibold))
+                            .accessibilityHidden(true)
+                    }
+                    Text(title).font(.system(size: compact ? 12 : 12.75, weight: .medium)).singleLine()
+                }
+                .foregroundStyle(highlighted ? p.accent : p.text)
+                .padding(.horizontal, compact ? 11 : 14)
+                .frame(height: compact ? 28 : 32)
+                .contentShape(.capsule)
+                .liquid(Capsule(style: .circular), tinted: highlighted)
+            }
+            .buttonStyle(Touchable(radius: compact ? 14 : 16))
+            .accessibilityLabel(title)
         }
-        .buttonStyle(Touchable(radius: compact ? 14 : 16))
-        .accessibilityLabel(title)
     }
 }
 
@@ -119,7 +135,7 @@ struct ToolActionGroup<Content: View>: View {
 
 struct SettingDivider: View {
     var body: some View {
-        Hairline().padding(.leading, ToolMetrics.rowInset + ToolMetrics.rowSymbolWidth + ToolMetrics.rowGap)
+        Hairline().padding(.horizontal, ToolMetrics.rowInset)
     }
 }
 

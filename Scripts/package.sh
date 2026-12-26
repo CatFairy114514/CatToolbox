@@ -12,7 +12,9 @@ app="$PWD/Artifacts/Cat的工具箱.app"
 source Scripts/release-signing.sh
 verify_cat_release_identity "$app"
 source Scripts/campus-vault.sh
+source Scripts/network-order.sh
 verify_cat_vault_update "$app"
+verify_cat_network_service "$app"
 version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")
 label="CatToolbox-$version"
 arch=$(/usr/bin/arch)
@@ -24,7 +26,9 @@ sourceDir="$temp/CatToolbox"
 /bin/cp -R Artifacts/Icon.png Artifacts/Preview "$sourceDir/Artifacts/"
 /usr/bin/find "$sourceDir" -name .DS_Store -delete
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$temp/$label-$arch.zip"
-/usr/bin/ditto -c -k --norsrc --keepParent "$sourceDir" "$temp/$label-source.zip"
+# The macOS application needs its native metadata. The portable source archive
+# needs UTF-8 flags on Chinese filenames, which ditto omits on this system.
+/usr/bin/python3 -I -B -m zipfile -c "$temp/$label-source.zip" "$sourceDir"
 /usr/bin/ditto -x -k "$temp/$label-$arch.zip" "$temp/verify"
 /usr/bin/codesign --verify --strict "$temp/verify/Cat的工具箱.app"
 /usr/bin/cmp "$app/Contents/MacOS/CatToolbox" "$temp/verify/Cat的工具箱.app/Contents/MacOS/CatToolbox"

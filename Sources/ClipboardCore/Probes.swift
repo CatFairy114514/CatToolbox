@@ -2,6 +2,41 @@ import Darwin
 import Foundation
 import IOKit.pwr_mgt
 
+extension RemoteState {
+    /// Read the local host assertion directly, independently of clipboard rules
+    /// and outbound device / assistance sessions. No CLI or Unic requests.
+    package static func uuInbound() -> Connection {
+        RemoteProbe().hostState(requireKnownOwner: true)
+    }
+
+    /// A fresh observation even when automatic clipboard switching is off.
+    /// This path never touches Unic or a saved pause receipt.
+    @concurrent package static func safeToDim(uu: ProcessState) async -> Bool {
+        let probe = RemoteProbe()
+        let state = probe.current(uu: uu)
+        // A control session can begin while the two outbound queries run.
+        return state.allowsDisplaySleep(latestHost: probe.hostState(requireKnownOwner: true))
+    }
+
+    func allowsDisplaySleep(latestHost: Connection) -> Bool {
+        !inSession && !uncertain && latestHost == .idle
+    }
+
+    /// Read-only preflight for swapping the installed app. Never acquire the switch lock,
+    /// consume a receipt, or ask Unic to change a channel.
+    package static func updateIdle(uu: ProcessState, support: URL) -> Bool {
+        RemoteProbe().current(uu: uu).allowsUpdate(support: support)
+    }
+
+    func allowsUpdate(support: URL) -> Bool {
+        guard !inSession, !uncertain else { return false }
+        let store = SwitchStore(
+            root: support.appendingPathComponent("UU-Unic"),
+            preferences: support.appendingPathComponent("CatToolbox/Tools/clipboard"))
+        return !store.contains(store.claim) && !store.contains(store.holdFile)
+    }
+}
+
 struct RemoteProbe {
     let cli: Command
     init(cli: String = "/Applications/UURemote.app/Contents/Helpers/uuyc-cli") {
@@ -13,7 +48,7 @@ struct RemoteProbe {
     }
     /// UURemoteServer holds a display sleep assertion while the Mac is being controlled.
     /// A running service by itself, or the CFNetwork storage assertion, is not a session.
-    func hostState() -> Connection {
+    func hostState(requireKnownOwner: Bool = false) -> Connection {
         var raw: Unmanaged<CFDictionary>?
         guard IOPMCopyAssertionsByProcess(&raw) == kIOReturnSuccess,
             let table = raw?.takeRetainedValue() as? [NSNumber: [[String: Any]]]
@@ -25,7 +60,10 @@ struct RemoteProbe {
             let count = name.withUnsafeMutableBytes { buf in
                 proc_name(pid.int32Value, buf.baseAddress!, UInt32(buf.count))
             }
-            guard count > 0 else { continue }
+            guard count > 0 else {
+                if requireKnownOwner { return .unknown }
+                continue
+            }
             let owner = String(decoding: name.prefix(Int(count)), as: UTF8.self)
             for item in relevant {
                 if Self.isUUAssertion(

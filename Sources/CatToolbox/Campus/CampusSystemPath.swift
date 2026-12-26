@@ -65,9 +65,13 @@ struct CampusSystemPath: Equatable, Sendable {
     // Ephemeral browser-like HTTPS through the user's normal proxy and DNS.
     // No WebKit cookies, campus credentials, redirect, URL cache or TLS exception.
     static func readSystemPage(_ target: CampusEndpoint) async -> Bool {
+        await checkSystemPage(target) == .passed
+    }
+
+    static func checkSystemPage(_ target: CampusEndpoint) async -> PageCheck {
         guard [.baidu, .tencent, .microsoft].contains(target), !Task.isCancelled,
             let url = URL(string: "https://\(target.host)\(target.resource)")
-        else { return false }
+        else { return .response }
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
@@ -79,16 +83,20 @@ struct CampusSystemPath: Equatable, Sendable {
         let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         do {
-            let (bytes, response) = try await session.bytes(from: url)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                http.url == url, http.expectedContentLength <= CampusHTTP.limit
-            else { return false }
+            // Identify the check consistently in the app and in an opt-in test host.
+            var request = URLRequest(url: url)
+            request.setValue("CatToolbox (macOS; connectivity check)", forHTTPHeaderField: "User-Agent")
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse, http.url == url else { return .response }
+            guard http.statusCode == 200 else { return .http(http.statusCode) }
+            guard http.expectedContentLength <= CampusHTTP.limit else { return .tooLarge }
             var data = Data()
             for try await byte in bytes {
-                guard data.count < CampusHTTP.limit, !Task.isCancelled else { return false }
+                guard !Task.isCancelled else { return .unavailable }
+                guard data.count < CampusHTTP.limit else { return .tooLarge }
                 data.append(byte)
             }
-            return CampusHTTP.isOrdinaryPage(String(decoding: data, as: UTF8.self))
-        } catch { return false }
+            return CampusHTTP.isOrdinaryPage(String(decoding: data, as: UTF8.self)) ? .passed : .invalidContent
+        } catch { return .failure(error) }
     }
 }

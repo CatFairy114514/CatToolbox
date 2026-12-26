@@ -69,13 +69,20 @@ enum CampusStatus: Equatable {
 @MainActor
 @Observable
 final class CampusTool: ToolboxModule {
-    static let info = ToolDescriptor(id: "campus", name: "校园网", symbol: "wifi", pinByDefault: true)
+    static let info = ToolDescriptor(id: "campus", name: "校园网", symbol: "graduationcap", pinByDefault: true)
     let descriptor = CampusTool.info
     private let context: ToolContext
     private let monitor = CampusMonitor()
     private let pulse = ToolPulse()
     private let vault = CampusVault()
     let banner = CampusBanner()
+    @ObservationIgnored weak var diagnostics: NetworkTool?
+    var diagnosticAccess: NetworkSnapshot.CampusAccess {
+        guard started, authorized else { return .unapproved }
+        if manualLink != nil { return .manual }
+        if editingKeychain || status.busy || task != nil || sleeping { return .busy }
+        return .available
+    }
     private(set) var settings: CampusSettings
     private(set) var status: CampusStatus = .off
     private(set) var authorized = false
@@ -121,6 +128,19 @@ final class CampusTool: ToolboxModule {
     var isEnabled: Bool { settings.enabled && settings.hasAccount }
     var canRetry: Bool { isEnabled && authorized && !status.busy }
     var hasPendingAttempt: Bool { settings.attempts.reserved != nil }
+
+    #if DEBUG
+        func loadFixture(_ name: String) {
+            guard !started else { return }
+            authorized = ["campus-online", "phone", "partial", "login"].contains(name)
+            if name.hasPrefix("controls") {
+                settings.hasAccount = true
+                settings.enabled = true
+                authorized = true
+                status = .online
+            }
+        }
+    #endif
 
     func start() {
         guard !started else { return }

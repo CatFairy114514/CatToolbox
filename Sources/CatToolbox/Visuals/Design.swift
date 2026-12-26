@@ -58,13 +58,6 @@ extension EnvironmentValues {
     }
 }
 
-enum Motion {
-    static let spring: Animation = .spring(response: 0.33, dampingFraction: 0.86)
-    static let quick: Animation = .smooth(duration: 0.17)
-    static let page: Animation = .smooth(duration: 0.205).delay(0.075)
-    static let outgoing: Animation = .smooth(duration: 0.105)
-    static let focus: Animation = .spring(response: 0.39, dampingFraction: 0.88)
-}
 struct CatSurface<Content: View>: View {
     let host: Host
     var visible: Bool
@@ -74,11 +67,14 @@ struct CatSurface<Content: View>: View {
     @Environment(\.colorScheme) private var scheme
     var body: some View {
         let p = Palette(scheme)
-        let animate = visible && host.preferences.animate && !reduceMotion && !preview
+        let animate = host.motionEnabled(visible: visible, reduce: reduceMotion, still: preview)
         content()
             .font(.system(size: 13))
             .foregroundStyle(p.ink)
             .tint(p.blue)
+            #if DEBUG
+                .overlay { ExportMarker() }
+            #endif
             .environment(\.catMotion, animate)
             .environment(\.contentVisible, visible)
             .environment(\.locale, Locale(identifier: "zh-Hans-CN"))
@@ -122,22 +118,29 @@ struct Frost: NSViewRepresentable {
 enum ToolMetrics {
     static let quickWidth: CGFloat = 355
     static let quickInset: CGFloat = 12
-    static let quickHeader: CGFloat = 56
-    static let quickFooter: CGFloat = 56
-    static func quickViewport(available: CGFloat) -> CGFloat { max(80, available - quickHeader - quickFooter) }
+    static func quickGap(available: CGFloat) -> CGFloat {
+        // Space belongs to the desktop, not a shared glass layer.
+        available < 480 ? 8 : 10
+    }
+    static let quickFooter: CGFloat = 44
+    static func quickHeader(available: CGFloat) -> CGFloat { available < 480 ? 63 : 130 }
+    static func quickViewport(available: CGFloat) -> CGFloat {
+        let gap = quickGap(available: available)
+        return max(60, available - quickHeader(available: available) - quickFooter - gap * 4)
+    }
     static func quickSize(naturalHeight: CGFloat, available: CGFloat) -> CGSize {
         CGSize(width: quickWidth, height: min(available, max(190, ceil(naturalHeight))))
     }
-    static let cardRadius: CGFloat = 18
+    static let cardRadius: CGFloat = 12
     static let rowInset: CGFloat = 17
-    static let rowGap: CGFloat = 11
-    static let rowSymbolWidth: CGFloat = 22
-    static let sectionSpacing: CGFloat = 20
-    static let detailWidth: CGFloat = 726
+    static let rowGap: CGFloat = 9
+    static let rowSymbolWidth: CGFloat = 20
+    static let sectionSpacing: CGFloat = 24
+    static let detailWidth: CGFloat = 680
     static let sidebarWidth: CGFloat = 212
     static let mainSize = CGSize(width: 918, height: 694)
     static let minimumSize = CGSize(width: 760, height: 510)
-    static func detailInset(for width: CGFloat) -> CGFloat { min(34, max(22, (width - 440) / 8)) }
+    static func detailInset(for width: CGFloat) -> CGFloat { min(34, max(24, (width - 438) / 6.6)) }
     static func popoverHeight(screen: CGFloat) -> CGFloat { max(210, min(724, screen - 48)) }
 }
 
@@ -146,37 +149,24 @@ struct TileStyle: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var solid
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.inSettings) private var flat
     var radius: CGFloat
-    func body(content: Content) -> some View {
+    @ViewBuilder func body(content: Content) -> some View {
         let p = Palette(scheme)
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        content
-            .background {
-                shape.fill(solid ? p.chrome : p.card)
-                    .overlay {
-                        if !solid {
-                            shape.fill(
-                                LinearGradient(
-                                    colors: [.white.opacity(p.dark ? 0.026 : 0.25), .clear],
-                                    startPoint: .topLeading, endPoint: .bottomTrailing))
-                        }
-                    }
-                    .shadow(color: .black.opacity(p.dark ? 0.085 : 0.037), radius: 9, y: 3)
-                    .allowsHitTesting(false)
-            }
-            .overlay {
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [p.dark ? .white.opacity(0.145) : .white.opacity(0.8), p.border.opacity(0.78)],
-                        startPoint: .topLeading, endPoint: .bottomTrailing),
-                    lineWidth: 0.75
-                )
-                .overlay(
+        let base = p.dark ? Color(rgb: 0x29292b) : Color.white
+        if flat {
+            content
+        } else {
+            content
+                .background(base.opacity(solid ? 1 : 0.91), in: shape)
+                .overlay {
                     shape.strokeBorder(
-                        p.ink.opacity(contrast == .increased ? 0.28 : (p.dark ? 0 : 0.06)), lineWidth: 0.6)
-                )
-                .allowsHitTesting(false)
-            }
+                        Color.primary.opacity(contrast == .increased ? 0.29 : p.dark ? 0.086 : 0.082),
+                        lineWidth: 0.7
+                    ).allowsHitTesting(false)
+                }
+        }
     }
 }
 
@@ -185,13 +175,14 @@ private struct LiquidControl<S: Shape>: ViewModifier {
     let shape: S
     let tinted: Bool
     let interactive: Bool
+    @Environment(\.isQuickPanel) private var inMenu
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var opaque
     @Environment(\.catMotion) private var motion
     @Environment(\.catStaticPreview) private var still
     func body(content: Content) -> some View {
         let p = Palette(scheme)
-        if opaque || still {
+        if opaque || still || inMenu {
             content
                 .background(shape.fill(p.chrome).overlay(shape.fill(tinted ? p.softBlue : p.chip.opacity(0.35))))
                 .overlay(
@@ -241,6 +232,7 @@ struct Touchable: ButtonStyle {
         let pressed: Bool
         @LocalState private var hover = false
         @Environment(\.colorScheme) var scheme
+        @Environment(\.catStaticPreview) private var still
         var body: some View {
             let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
             label
@@ -252,7 +244,7 @@ struct Touchable: ButtonStyle {
                 .contentShape(shape)
                 .scaleEffect(pressed && animate ? scale : 1)
                 .opacity(enabled ? 1 : 0.46)
-                .onHover { hover = $0 }
+                .onHover { if !still { hover = $0 } }
                 .animation(animate ? Motion.quick : nil, value: hover)
                 .animation(animate ? Motion.spring : nil, value: pressed)
         }
@@ -285,20 +277,20 @@ struct ToolSectionTitle: View {
     @Environment(\.colorScheme) private var scheme
     var body: some View {
         Text(title)
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(Palette(scheme).text)
+            .font(.system(size: 13.5, weight: .semibold))
+            .foregroundStyle(Palette(scheme).ink)
             .accessibilityAddTraits(.isHeader)
     }
 }
 
 struct SettingsGroup<Content: View>: View {
     let title: String
-    var topGap: CGFloat = 10
+    var topGap: CGFloat = 9
     @ViewBuilder var content: () -> Content
     var body: some View {
         VStack(alignment: .leading, spacing: topGap) {
             if !title.isEmpty {
-                ToolSectionTitle(title: title).padding(.leading, 4)
+                ToolSectionTitle(title: title).padding(.leading, ToolMetrics.rowInset)
             }
             VStack(spacing: 0, content: content).tile()
         }
@@ -306,36 +298,39 @@ struct SettingsGroup<Content: View>: View {
 }
 
 struct SettingLine<Trailing: View>: View {
-    let symbol: String
+    @Environment(\.readOnlySettings) private var readOnly
+    var symbol: String = ""
     let title: String
     var note: String? = nil
-    var height: CGFloat = 52
+    var height: CGFloat = 45
     var symbolAccent: Bool = false
     @ViewBuilder let trailing: () -> Trailing
     @Environment(\.colorScheme) private var scheme
     var body: some View {
         let p = Palette(scheme)
         HStack(spacing: ToolMetrics.rowGap) {
-            Image(systemName: symbol)
-                .font(.system(size: 15, weight: .medium))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(symbolAccent ? p.accent : p.secondary)
-                .frame(width: ToolMetrics.rowSymbolWidth)
-                .accessibilityHidden(true)
+            if !symbol.isEmpty {
+                Image(systemName: symbol)
+                    .font(.system(size: 15, weight: .medium))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(symbolAccent ? p.accent : p.secondary)
+                    .frame(width: ToolMetrics.rowSymbolWidth)
+                    .accessibilityHidden(true)
+            }
             VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.system(size: 13.5, weight: .medium)).foregroundStyle(p.ink)
+                Text(title).font(.system(size: 14)).foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let note, !note.isEmpty {
-                    Text(note).font(.system(size: 12)).foregroundStyle(p.secondary)
+                    Text(note).font(.system(size: 12)).foregroundStyle(.secondary).lineSpacing(1.5)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 3)
-            trailing().layoutPriority(1)
+            trailing().layoutPriority(1).disabled(readOnly)
         }
         .padding(.horizontal, ToolMetrics.rowInset)
-        .padding(.vertical, note == nil ? 7 : 11)
-        .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
+        .padding(.vertical, note == nil ? 8 : 12)
+        .frame(maxWidth: .infinity, minHeight: max(height, 51), alignment: .leading)
     }
 }
 
@@ -346,6 +341,7 @@ struct ActionMenu<Content: View>: View {
     var small = false
     var glass = false
     var maxLabelWidth: CGFloat = 192
+    @Environment(\.inSettings) private var inSettings
     @ViewBuilder var content: () -> Content
     @Environment(\.colorScheme) private var scheme
     var body: some View {
@@ -373,7 +369,22 @@ struct ActionMenu<Content: View>: View {
             .accessibilityLabel(title)
         }.menuStyle(.button).buttonStyle(.plain)
             .menuIndicator(.hidden).fixedSize().help(title)
-        if glass {
+        if inSettings {
+            Menu(content: content) {
+                HStack(spacing: 6) {
+                    if let symbol { Image(systemName: symbol) }
+                    Text(title).font(.body).singleLine()
+                        .frame(
+                            minWidth: 0, maxWidth: max(32, maxLabelWidth - (symbol == nil ? 28 : 49)),
+                            alignment: .trailing)
+                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }.foregroundStyle(.primary).padding(.horizontal, 6).frame(height: 25)
+                    .contentShape(.rect)
+            }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(title)
+        } else if glass {
             selector.liquid(Capsule(style: .circular), tinted: highlighted)
         } else {
             selector
@@ -408,6 +419,7 @@ struct SwitchView: View {
     let binding: Binding<Bool>
     var mini = false
     var showText = false
+    @Environment(\.inSettings) private var inSettings
     @Environment(\.colorScheme) var scheme
     var body: some View {
         HStack(spacing: 9) {
@@ -415,12 +427,19 @@ struct SwitchView: View {
                 Text(label).font(.system(size: mini ? 12 : 13, weight: .medium)).foregroundStyle(
                     Palette(scheme).text)
             }
-            Toggle(label, isOn: binding)
-                .labelsHidden()
-                .toggleStyle(CatToggleStyle(mini: mini))
-                .controlSize(mini ? .small : .regular)
-                .tint(Palette(scheme).blue)
-                .accessibilityLabel(label)
+            if inSettings {
+                Toggle(label, isOn: binding)
+                    .labelsHidden().toggleStyle(.switch)
+                    .controlSize(.regular)
+                    .accessibilityLabel(label)
+            } else {
+                Toggle(label, isOn: binding)
+                    .labelsHidden()
+                    .toggleStyle(CatToggleStyle(mini: mini))
+                    .controlSize(mini ? .small : .regular)
+                    .tint(Palette(scheme).blue)
+                    .accessibilityLabel(label)
+            }
         }
         .fixedSize()
     }
@@ -432,8 +451,9 @@ typealias LocalState<Value> = SwiftUI.State<Value>
 
 /// Use an unambiguous track even while a menu-bar app isn't the key application.
 /// The native accessibility representation preserves switch actions and keyboard navigation.
-private struct CatToggleStyle: ToggleStyle {
+struct CatToggleStyle: ToggleStyle {
     let mini: Bool
+    var showsLabel = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.catMotion) private var motion
     @Environment(\.accessibilityDifferentiateWithoutColor) private var symbols
@@ -448,40 +468,44 @@ private struct CatToggleStyle: ToggleStyle {
         let isOn = configuration.isOn
         let track: Color =
             isOn ? Color(rgb: p.dark ? 0x527ff0 : 0x3266df) : Color(rgb: p.dark ? 0x535663 : 0xc3c6cf)
+        let indicator = ZStack {
+            Capsule(style: .circular).fill(track)
+                .overlay(
+                    Capsule(style: .circular).fill(
+                        LinearGradient(
+                            colors: [.white.opacity(isOn ? 0.085 : 0.04), .clear, .black.opacity(0.065)],
+                            startPoint: .top, endPoint: .bottom))
+                )
+                .overlay(
+                    Capsule(style: .circular).strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(p.dark ? 0.26 : 0.14), .black.opacity(0.09)],
+                            startPoint: .top, endPoint: .bottom), lineWidth: 0.7)
+                )
+                .brightness(hovering && enabled ? 0.035 : 0)
+            if symbols {
+                Image(systemName: isOn ? "line.vertical" : "circle")
+                    .font(.system(size: 7, weight: .semibold)).foregroundColor(.white)
+                    .offset(x: (isOn ? -1 : 1) * w * 0.30)
+            }
+            Capsule(style: .circular).fill(
+                LinearGradient(colors: [.white, Color(rgb: 0xf5f6fb)], startPoint: .top, endPoint: .bottom)
+            )
+            .frame(width: knob, height: h - 2 * inset)
+            .shadow(color: .black.opacity(0.20), radius: 1.5, y: 0.7)
+            .offset(x: (isOn ? 1 : -1) * (w - knob - 2 * inset) * 0.5)
+        }
+        .frame(width: w, height: h)
+        .animation(motion ? .spring(response: 0.30, dampingFraction: 0.84) : nil, value: isOn)
+        .animation(motion ? Motion.quick : nil, value: hovering)
+        .padding(.vertical, 4)
         return Button {
             configuration.isOn.toggle()
         } label: {
-            ZStack {
-                Capsule(style: .circular).fill(track)
-                    .overlay(
-                        Capsule(style: .circular).fill(
-                            LinearGradient(
-                                colors: [.white.opacity(isOn ? 0.085 : 0.04), .clear, .black.opacity(0.065)],
-                                startPoint: .top, endPoint: .bottom))
-                    )
-                    .overlay(
-                        Capsule(style: .circular).strokeBorder(
-                            LinearGradient(
-                                colors: [.white.opacity(p.dark ? 0.26 : 0.14), .black.opacity(0.09)],
-                                startPoint: .top, endPoint: .bottom), lineWidth: 0.7)
-                    )
-                    .brightness(hovering && enabled ? 0.035 : 0)
-                if symbols {
-                    Image(systemName: isOn ? "line.vertical" : "circle")
-                        .font(.system(size: 7, weight: .semibold)).foregroundColor(.white)
-                        .offset(x: (isOn ? -1 : 1) * w * 0.30)
-                }
-                Capsule(style: .circular).fill(
-                    LinearGradient(colors: [.white, Color(rgb: 0xf5f6fb)], startPoint: .top, endPoint: .bottom)
-                )
-                .frame(width: knob, height: h - 2 * inset)
-                .shadow(color: .black.opacity(0.20), radius: 1.5, y: 0.7)
-                .offset(x: (isOn ? 1 : -1) * (w - knob - 2 * inset) * 0.5)
+            HStack(spacing: 6) {
+                if showsLabel { configuration.label }
+                indicator
             }
-            .frame(width: w, height: h)
-            .animation(motion ? .spring(response: 0.30, dampingFraction: 0.84) : nil, value: isOn)
-            .animation(motion ? Motion.quick : nil, value: hovering)
-            .padding(.vertical, 4)
             .contentShape(Rectangle())
         }
         .buttonStyle(Touchable(radius: h / 2, scale: 0.96))
@@ -489,5 +513,40 @@ private struct CatToggleStyle: ToggleStyle {
         .accessibilityRepresentation {
             Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
         }
+    }
+}
+
+/// When only part of a list fits, soften just the edges with more content.
+/// Fully visible cards keep their entire native outline.
+struct OverflowEdges: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduce
+    @LocalState private var edges = Edge.Set()
+    func body(content: Content) -> some View {
+        content
+            .onScrollGeometryChange(for: Edge.Set.self) { geometry in
+                var result = Edge.Set()
+                if geometry.visibleRect.minY > 2 { result.insert(.top) }
+                if geometry.visibleRect.maxY < geometry.contentSize.height - 2 { result.insert(.bottom) }
+                return result
+            } action: { _, new in
+                edges = new
+            }
+            .mask {
+                if edges.isEmpty || reduce {
+                    Rectangle()
+                } else {
+                    VStack(spacing: 0) {
+                        if edges.contains(.top) {
+                            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                                .frame(height: 14)
+                        }
+                        Rectangle()
+                        if edges.contains(.bottom) {
+                            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                                .frame(height: 14)
+                        }
+                    }
+                }
+            }
     }
 }

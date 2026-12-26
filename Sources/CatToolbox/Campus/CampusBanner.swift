@@ -11,7 +11,11 @@ final class CampusBanner {
     private var timer: Task<Void, Never>?
     private var generation: UInt = 0
     private var animate: Bool {
-        host?.preferences.animate == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        guard host?.preferences.animate == true, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+            let number = button?.window?.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]
+                as? NSNumber
+        else { return false }
+        return CGDisplayIsAsleep(number.uint32Value) == 0
     }
 
     func attach(to button: NSStatusBarButton, host: Host) {
@@ -97,12 +101,16 @@ final class CampusBanner {
             do { try await Task.sleep(for: .milliseconds(ms)) } catch { return }
             guard let self, self.generation == token, let pane = self.panel else { return }
             if self.animate {
-                await NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.23
-                    context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                    pane.animator().alphaValue = 0
-                    pane.animator().setFrame(pane.frame.offsetBy(dx: 0, dy: 12), display: true)
-                }
+                NSAnimationContext.runAnimationGroup(
+                    { context in
+                        context.duration = 0.23
+                        context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                        pane.animator().alphaValue = 0
+                        pane.animator().setFrame(pane.frame.offsetBy(dx: 0, dy: 12), display: true)
+                    }, completionHandler: nil)
+                // WindowServer can suspend animation completions while all
+                // displays are asleep. Retire the panel on our own deadline.
+                do { try await Task.sleep(for: .milliseconds(230)) } catch { return }
             }
             if self.generation == token { self.dismiss() }
         }

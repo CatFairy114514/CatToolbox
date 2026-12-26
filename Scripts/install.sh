@@ -31,6 +31,24 @@ function cat_installed_pid() {
 function cat_legacy_loaded() {
     /bin/launchctl print "$domain/$label" >/dev/null 2>&1
 }
+function cat_require_update_idle() {
+    local facts power
+    power=$(/usr/bin/pmset -g assertions)
+    if [[ "$power" == *CatToolbox.Scenes.MC* || -e "$support/CatToolbox/Tools/scenes/recovery.json" ]]; then
+        print -u2 '情景模式正在运行或仍有待核对的设置。请先切回日常工作并完成恢复，再更新。'
+        return 75
+    fi
+    if [[ "$power" == *CatToolbox.ScreenOff* || "$power" == *CatToolbox.DisplayAwake* ]]; then
+        print -u2 '工具箱正在守护熄屏任务或保持屏幕常亮，待本次结束后再更新。'
+        return 75
+    fi
+    facts=$("$stage/new.app/Contents/MacOS/CatToolbox" --status --check-update-idle)
+    if [[ "$(/usr/bin/plutil -extract updateIdle raw -o - - <<< "$facts")" != true ||
+          -e "$support/CatToolbox/Tools/clipboard/manual-pause.json" || -e "$support/UU-Unic/paused-revision" ]]; then
+        print -u2 '有远控、待恢复的暂停或状态尚未确认。当前工具箱继续运行，空闲后再更新。'
+        return 75
+    fi
+}
 # Serialize swaps when multiple local builds are in progress. The OS releases the lock on exit.
 (umask 077; /bin/mkdir -p "$migrationDir"; : >> "$migrationDir/installer.lock")
 zmodload zsh/system
@@ -41,8 +59,10 @@ zsystem flock -t 30 -f installLockFD "$migrationDir/installer.lock" || {
 verify_cat_bundle "$sourceApp"
 source Scripts/release-signing.sh
 source Scripts/campus-vault.sh
+source Scripts/network-order.sh
 verify_cat_release_identity "$sourceApp"
 verify_cat_vault_update "$sourceApp"
+verify_cat_network_service "$sourceApp"
 if [[ -e "$target" || -L "$target" ]]; then verify_cat_bundle "$target"; fi
 if [[ -e "$agent" || -L "$agent" ]]; then
     if [[ -L "$agent" || "$(/usr/bin/plutil -extract Label raw -o - "$agent")" != "$label" ||
@@ -85,11 +105,22 @@ trap cat_install_cleanup EXIT
 verify_cat_bundle "$stage/new.app"
 verify_cat_release_identity "$stage/new.app"
 verify_cat_vault_update "$stage/new.app"
+verify_cat_network_service "$stage/new.app"
 if [[ -e "$target" ]]; then
     verify_cat_release_continuity "$target" "$stage/new.app"
-    /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$target" "$migrationDir/previous-$(date +%Y%m%d-%H%M%S).zip"
+    cat_require_update_idle
+    archive="$migrationDir/previous-$(date +%Y%m%d-%H%M%S).zip"
+    [[ ! -e "$archive" && ! -L "$archive" ]] || { print -u2 '备份已存在，保留原件。'; exit 1; }
+    /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$target" "$stage/previous.zip"
+    /usr/bin/ditto -x -k "$stage/previous.zip" "$stage/check"
+    verify_cat_bundle "$stage/check/Cat的工具箱.app"
+    /usr/bin/cmp "$bin" "$stage/check/Cat的工具箱.app/Contents/MacOS/CatToolbox"
+    /bin/mv "$stage/previous.zip" "$archive"
+    print "已核验并保留旧版 $archive"
     pid="$(cat_installed_pid)"
+    cat_require_update_idle
     if [[ -n "$pid" ]]; then
+        [[ "$pid" == "$(cat_installed_pid)" ]] || { print -u2 '旧版进程已变化，取消替换。'; exit 1; }
         # Signal only the executable of our verified installed bundle, never other apps.
         relaunch=1
         /bin/kill -TERM "$pid"

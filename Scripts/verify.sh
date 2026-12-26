@@ -13,6 +13,15 @@ fi
 source "${0:A:h}/release-signing.sh"
 verify_cat_release_identity "$app"
 source "${0:A:h}/campus-vault.sh"
+if [[ -e "$app/Contents/MacOS/CatNetworkOrder" || -e "$app/Contents/Library/LaunchDaemons/local.fairycat.CatToolbox.NetworkOrder.plist" ]]; then
+    (
+        cd "${0:A:h}/.."
+        source Scripts/network-order.sh
+        verify_cat_network_service "$app"
+    )
+    "$bin" --check-network-service
+    print '✓ 按需选路服务签名和配置有效'
+fi
 if [[ -e "$app/$catVaultRel" ]]; then
     verify_cat_vault "$app/$catVaultRel" "$catVaultID"
     print '✓ 校园网钥匙串服务签名有效'

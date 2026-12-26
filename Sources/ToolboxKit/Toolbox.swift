@@ -51,12 +51,18 @@ public protocol ToolboxModule: AnyObject, Observable {
     func refresh(_ reason: RefreshReason)
     func stop() async
     func quickView() -> AnyView
+    /// Adjacent compact controls can share a row without changing the user's order.
+    var pairsInQuickPanel: Bool { get }
+    /// A short, actionable alert for pinned tools, visible even when their card is scrolled away.
+    func quickAlert() -> AnyView?
     func detailView() -> AnyView
 }
 
 extension ToolboxModule {
+    public var pairsInQuickPanel: Bool { false }
     public func refresh(_ reason: RefreshReason) {}
     public func stop() async {}
+    public func quickAlert() -> AnyView? { nil }
 }
 
 @MainActor
@@ -129,6 +135,12 @@ public final class ToolRegistry {
     public var quickModules: [any ToolboxModule] {
         layout.visible.compactMap { self.module($0) }
     }
+    public var quickAlert: AnyView? {
+        for module in quickModules {
+            if let alert = module.quickAlert() { return alert }
+        }
+        return nil
+    }
     public var orderedModules: [any ToolboxModule] {
         layout.order.compactMap { self.module($0) }
     }
@@ -154,9 +166,9 @@ public final class ToolRegistry {
         running = true
         for module in modules { module.start() }
     }
-    public func refresh(_ reason: RefreshReason) {
+    public func refresh(_ reason: RefreshReason, excluding skippedID: String? = nil) {
         guard running else { return }
-        for module in modules { module.refresh(reason) }
+        for module in modules where module.descriptor.id != skippedID { module.refresh(reason) }
     }
     public func applicationChanged(_ bundle: String) {
         guard running else { return }

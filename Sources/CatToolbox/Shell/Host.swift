@@ -6,6 +6,7 @@ import SwiftUI
 import ToolboxKit
 
 enum Destination: Hashable {
+    case dashboard
     case tool(String)
     case settings
     case activity
@@ -34,6 +35,8 @@ enum InterfaceStyle: String, CaseIterable, Codable {
 struct Preferences: Codable, Equatable {
     var theme = InterfaceStyle.system
     var animate = true
+    var arrangement: ToolArrangement?
+    var hideProcesses: Bool?
 }
 
 @MainActor
@@ -82,24 +85,91 @@ final class Host {
     let login: LaunchPreference
     let store: SettingsStore
     let preview: Bool
+    let dashboard: DashboardModel
+    var previewingSystem: Bool { preview && !dashboard.preview }
+    #if DEBUG
+        var fixtureReduceMotion = false
+    #endif
+    func motionEnabled(visible: Bool, reduce: Bool, still: Bool) -> Bool {
+        var reduced = reduce
+        #if DEBUG
+            if preview && fixtureReduceMotion { reduced = true }
+        #endif
+        return Motion.allowed(visible: visible, enabled: preferences.animate, reduce: reduced, still: still)
+    }
     private(set) var preferences: Preferences
-    var destination: Destination = .settings
-    var windowVisible = false
-    var popoverVisible = false
+    var inspecting = false
+    var searchText = ""
+    var searchRequests = 0
+    var settingsFocus: SettingsFocus?
+    var past: [ToolboxRoute] = []
+    var future: [ToolboxRoute] = []
+    @ObservationIgnored var browsingHistory = false
+    @ObservationIgnored var openMonitor: () -> Void = {}
+    @ObservationIgnored var resizeMonitor: () -> Void = {}
+    var monitorFillsDesktop = false
+    var monitorFullScreen = false
+
+    var destination: Destination = .dashboard {
+        didSet {
+            if destination != oldValue {
+                if !browsingHistory {
+                    remember(route(for: oldValue))
+                }
+                inspecting = false
+                searchText = ""
+                settingsFocus = nil
+            }
+            if destination != .activity { activitySource = "" }
+            syncDashboard()
+        }
+    }
+    var activitySource = ""
+    func openActivity(source: String) {
+        activitySource = registry.module(source) == nil ? "" : source
+        destination = .activity
+    }
+    var monitorVisible = false {
+        didSet { syncDashboard() }
+    }
+    var windowVisible = false {
+        didSet { syncDashboard() }
+    }
+    var popoverVisible = false {
+        didSet {
+            if !popoverVisible { expandedQuickTool = nil }
+            syncDashboard()
+        }
+    }
+    /// Transient disclosure, never part of the saved order or the tool's settings.
+    var expandedQuickTool: String?
+    #if DEBUG
+        @ObservationIgnored var fixtureSidebarFrames = [String: CGRect]()
+        @ObservationIgnored var fixtureSidebarHeight: CGFloat = 0
+        @ObservationIgnored var fixturePinnedTime: Date?
+        @ObservationIgnored var testedPanelID: UUID?
+        @ObservationIgnored var buildingPanelID: UUID?
+        @ObservationIgnored var controlFrames: [String: CGRect] = [:]
+        @ObservationIgnored var monitorBounds: ((CGRect) -> Void)?
+    #endif
     private(set) var registry: ToolRegistry!
     var settingsFailed = false
+    var screenOffProblem: String?
+    @ObservationIgnored var turnOffDisplay: () -> Void = {}
     @ObservationIgnored var show: (Destination?) -> Void = { _ in }
     @ObservationIgnored var shouldQuit: () -> Void = {}
     @ObservationIgnored var didChangeAppearance: () -> Void = {}
     @ObservationIgnored var didChangeLayout: () -> Void = {}
 
-    init(directory: URL, mock: String? = nil) {
+    init(directory: URL, mock: String? = nil, dashboard: DashboardModel? = nil) {
         self.directory = directory
         preview = mock != nil
+        self.dashboard = dashboard ?? DashboardModel.make(mock: mock)
         journal = ActivityJournal(directory: directory)
         store = SettingsStore(file: directory.appendingPathComponent("appearance.json"))
         preferences = store.read(Preferences.self) ?? Preferences()
         login = LaunchPreference(preview: mock != nil)
+        self.dashboard.setNamesHidden(preferences.hideProcesses ?? false)
         var modules = Self.registrations
         #if DEBUG
             if let mock, mock == "many" || mock == "few" {
@@ -111,10 +181,28 @@ final class Host {
         registry = ToolRegistry(registrations: modules, root: directory, journal: journal) { [weak self] id in
             self?.show(.tool(id))
         }
-        if let first = registry.modules.first { destination = .tool(first.descriptor.id) }
+        let campus = registry.module(CampusTool.info.id) as? CampusTool
+        let network = registry.module(NetworkTool.info.id) as? NetworkTool
+        campus?.diagnostics = network
+        network?.campus = campus
+        let scenes = registry.module(SceneTool.info.id) as? SceneTool
+        scenes?.manualDisplay = { [weak self] in self?.turnOffDisplay() }
         #if DEBUG
             if let mock {
-                (registry.module("clipboard") as? ClipboardTool)?.loadFixture(mock)
+                campus?.loadFixture(mock)
+                network?.loadFixture(mock == "remote-server" ? "scenes" : mock)
+                (registry.module(AwakeTool.info.id) as? AwakeTool)?.loadFixture(mock)
+                (registry.module(ResourceWatchTool.info.id) as? ResourceWatchTool)?.loadFixture(mock)
+                (registry.module("clipboard") as? ClipboardTool)?.loadFixture(
+                    mock == "remote-server" ? "controlled" : mock)
+                scenes?.loadFixture(mock == "remote-server" ? "scenes" : mock)
+                if mock.hasPrefix("controls") || mock.hasPrefix("scenes"),
+                    let index = registry.layout.order.firstIndex(of: CampusTool.info.id)
+                {
+                    if mock.hasPrefix("controls") { registry.setPinned(SceneTool.info.id, false) }
+                    registry.move(from: IndexSet(integer: index), to: registry.layout.order.count - 1)
+                    if mock == "controls-expanded" { expandedQuickTool = ClipboardTool.info.id }
+                }
                 if mock == "empty" {
                     for module in registry.quickModules { registry.setPinned(module.descriptor.id, false) }
                 }
@@ -126,6 +214,27 @@ final class Host {
 
     var version: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
+    }
+
+    private func syncDashboard() {
+        // Both presentations use the same task, interval, pause state and delta baseline.
+        let full = monitorVisible || (windowVisible && destination == .dashboard)
+        dashboard.setVisible(popoverVisible || full, full: full)
+        let sceneID = SceneTool.info.id
+        (registry?.module(sceneID) as? SceneTool)?.visible(
+            detail: windowVisible && destination == .tool(sceneID),
+            quick: popoverVisible && registry.layout.visible.contains(sceneID))
+    }
+
+    func refreshPresentation() {
+        guard destination != .dashboard else { return }
+        // Bringing a read-only diagnosis to the front must not kick off an authentication attempt.
+        let watching = destination == .tool(ResourceWatchTool.info.id)
+        let passive =
+            destination == .tool(NetworkTool.info.id) || watching || destination == .tool(SceneTool.info.id)
+        let skip = passive ? CampusTool.info.id : nil
+        if watching { (registry.module(ResourceWatchTool.info.id) as? ResourceWatchTool)?.checkPermission() }
+        registry.refresh(.presentation, excluding: skip)
     }
 
     func start() {
@@ -145,12 +254,26 @@ final class Host {
         persist()
         didChangeAppearance()
     }
+    func setArrangement(_ value: ToolArrangement) {
+        guard value != arrangement else { return }
+        preferences.arrangement = value
+        expandedQuickTool = nil
+        persist()
+        didChangeLayout()
+    }
+    func setProcessPrivacy(_ hide: Bool) {
+        dashboard.setNamesHidden(hide)
+        preferences.hideProcesses = hide
+        persist()
+    }
     func setAnimate(_ value: Bool) {
         preferences.animate = value
         persist()
     }
     func togglePin(_ id: String, value: Bool) {
+        if !value && expandedQuickTool == id { expandedQuickTool = nil }
         registry.setPinned(id, value)
+        if id == SceneTool.info.id { syncDashboard() }
         didChangeLayout()
     }
     func setLogin(_ value: Bool) {

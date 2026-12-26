@@ -18,6 +18,30 @@ private func withHost(_ fixture: String = "ready", _ body: (CatToolbox.Host, Cli
     #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("installed").path))
 }
 
+@Test @MainActor func upgradingTwoToolsPreservesOldOrderAndHiddenCards() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    var old = ToolLayout()
+    old.merge([ClipboardTool.info, CampusTool.info])
+    old.shift("campus", by: -1)
+    old.show("clipboard", false)
+    let store = SettingsStore(file: root.appendingPathComponent("layout.json"))
+    try store.write(old)
+    let host = CatToolbox.Host(directory: root, mock: "network-idle")
+    host.start()
+    #expect(host.registry.layout.order == ["campus", "clipboard", "network", "awake", "resources", "scenes"])
+    #expect(
+        host.registry.quickModules.map(\.descriptor.id) == ["campus", "network", "awake", "resources", "scenes"])
+    #expect(store.read(ToolLayout.self) == old)
+    let network = try #require(host.registry.module("network") as? NetworkTool)
+    let awake = try #require(host.registry.module("awake") as? AwakeTool)
+    #expect(!network.running && network.report == nil && !awake.isEnabled)
+    host.togglePin("network", value: false)
+    let next = CatToolbox.Host(directory: root, mock: "network-idle")
+    #expect(next.registry.layout.visible == ["campus", "awake", "resources", "scenes"])
+    #expect(next.registry.layout.order == host.registry.layout.order)
+}
+
 @Test @MainActor func presentationAndRulesSurviveReopening() throws {
     try withHost { host, tool in
         #expect(host.preferences.theme == .system && host.preferences.animate)

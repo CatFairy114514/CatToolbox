@@ -4,11 +4,50 @@ import Observation
 import ServiceManagement
 import SwiftUI
 import ToolboxKit
+import UUDisplay
 
 @main
 struct CatToolboxApplication {
     @MainActor static func main() {
         umask(0o077)
+        #if RESOURCE_LAB
+            if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--watch-lab" {
+                WatchLab.main(CommandLine.arguments[2])
+                return
+            }
+        #endif
+        if CommandLine.arguments.dropFirst().first == "--network-lines" {
+            LineInventory.printCoverage()
+            return
+        }
+        if CommandLine.arguments.dropFirst().first == "--check-network-service" {
+            guard LineServiceClient.verifyBundle() else { exit(1) }
+            print("signed network service verified", LineServiceClient.status.rawValue)
+            return
+        }
+        if CommandLine.arguments.dropFirst().first == "--dashboard-check" {
+            DashboardReader.printCoverage()
+            return
+        }
+        if CommandLine.arguments.dropFirst().first == "--lid-check" {
+            // Probe the notification registration with an inert callback only.
+            let driver = SystemLidDriver()
+            guard driver.start({ _ in }) else {
+                print("lid observer unavailable")
+                exit(1)
+            }
+            print("lid observer ready", driver.snapshot())
+            driver.stop()
+            return
+        }
+        if CommandLine.arguments.dropFirst().first == "--uu-display-check" {
+            print(UUDisplayMonitor.diagnostic())
+            return
+        }
+        if CommandLine.arguments.dropFirst().first == "--resource-check" {
+            ResourceReader.printCoverage()
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "--status" {
             printStatus()
             return
@@ -37,11 +76,16 @@ struct CatToolboxApplication {
             "Library/Application Support")
         let current = FileManager.default.fileExists(
             atPath: root.appendingPathComponent("UU-Unic/paused-revision").path)
-        let data: [String: Any] = [
+        var data: [String: Any] = [
             "login": login, "runningInstances": count, "hasPauseReceipt": current,
+            "networkAccess": LineServiceClient.status.rawValue,
             "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
                 ?? "development",
         ]
+        if CommandLine.arguments.contains("--check-update-idle") {
+            let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.uuremote")
+            data["updateIdle"] = RemoteState.updateIdle(uu: running.isEmpty ? .stopped : .running, support: root)
+        }
         if let output = try? JSONSerialization.data(withJSONObject: data, options: [.sortedKeys]) {
             print(String(decoding: output, as: UTF8.self))
         }
@@ -49,20 +93,32 @@ struct CatToolboxApplication {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private(set) var host: Host!
     private var statusItem: NSStatusItem?
-    private var popover: NSPopover?
+    private var popover: ControlPanelWindow?
     private var lastClosed: TimeInterval = -1
     private var window: NSWindow?
+    private var monitor: NSWindow?
+    private var previousMonitorFrame: CGRect?
     private var isExiting = false
+    private var preparingQuit = false
     private var readyToQuit = false
     private var systemAwaitingReply = false
     private var terminateSignal: DispatchSourceSignal?
     private var lifecycleObservers: [NSObjectProtocol] = []
+    private var screenOff: ScreenOff?
     private let instance = AppInstance()
+    private let watchAlerts = WatchAlertRouter()
     #if DEBUG
         var captureDirectory: URL?
+        func attachPreviewMonitor(_ board: NSWindow?) {
+            guard captureDirectory != nil, host.preview, board?.alphaValue ?? 0 == 0 else { return }
+            monitor?.delegate = nil
+            monitor = board
+            monitor?.delegate = self
+            updateMonitorFrame()
+        }
     #endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -70,6 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             .appendingPathComponent("CatToolbox")
         var directory = root
         var mock: String?
+        let dashboard: DashboardModel?
         #if DEBUG
             let launchArgs = CommandLine.arguments
             if let i = launchArgs.firstIndex(of: "--fixture"), i + 1 < launchArgs.count {
@@ -79,11 +136,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 captureDirectory = URL(fileURLWithPath: launchArgs[i + 1])
                 mock = mock ?? "ready"
             }
+            // Double-clicking the isolated preview should be useful even if the installed
+            // copy is busy. It never claims the production lock or starts the six services.
+            let lab = Bundle.main.bundleIdentifier == "local.fairycat.CatToolbox.preview"
+            let direct =
+                !launchArgs.contains("--fixture") && captureDirectory == nil
+                && !launchArgs.contains("--show") && !launchArgs.contains("--quick")
+            let verifying = captureDirectory != nil && launchArgs.contains("--check-live-preview")
+            dashboard = lab && (direct || verifying) ? DashboardModel() : nil
             if mock != nil || Bundle.main.bundleIdentifier != "local.fairycat.CatToolbox" {
                 mock = mock ?? "ready"
                 directory = FileManager.default.temporaryDirectory.appendingPathComponent(
                     "catbox-preview-" + UUID().uuidString)
             }
+        #else
+            dashboard = nil
         #endif
         if mock == nil {
             guard instance.claim(directory: root) else {
@@ -91,19 +158,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 return
             }
         }
-        host = Host(directory: directory, mock: mock)
+        host = Host(directory: directory, mock: mock, dashboard: dashboard)
+        if host.previewingSystem { host.setProcessPrivacy(true) }
         host.show = { [weak self] page in self?.openWindow(page) }
         host.shouldQuit = { [weak self] in self?.requestQuit() }
+        host.openMonitor = { [weak self] in self?.openDesktopMonitor() }
+        host.resizeMonitor = { [weak self] in self?.toggleDesktopFrame() }
         host.didChangeAppearance = { [weak self] in self?.applyAppearance() }
-        host.didChangeLayout = { [weak self] in self?.measurePopover() }
+        host.didChangeLayout = { [weak self] in self?.popover?.requestMeasure() }
+        if !host.preview {
+            let scenes = host.registry.module(SceneTool.info.id) as? SceneTool
+            watchAlerts.openScenes = { [weak scenes] in scenes?.context.openDetails() }
+            screenOff = ScreenOff(awake: host.registry.module(AwakeTool.info.id) as? AwakeTool) {
+                [weak self, weak scenes] message in
+                guard let host = self?.host else { return }
+                scenes?.displayFeedback(message)
+                host.screenOffProblem = message
+                if let message { host.journal.append(title: "一键熄屏", message: message, kind: .warning) }
+            }
+            host.turnOffDisplay = { [weak self, weak scenes] in
+                guard let self, !self.isExiting, !self.preparingQuit else { return }
+                // A second indefinite hold would defeat the scene's battery deadline.
+                self.screenOff?.request(keepAwake: scenes?.isEnabled != true)
+            }
+            if let watch = host.registry.module(ResourceWatchTool.info.id) as? ResourceWatchTool {
+                watchAlerts.open = { [weak watch] route in watch?.show(route) }
+            }
+            watchAlerts.install()
+        }
         applyAppearance()
         makeAppMenu()
         host.start()
         #if DEBUG
             if let folder = captureDirectory {
-                DispatchQueue.main.async { [self] in
+                Task { @MainActor [self] in
                     do {
-                        try Capture.draw(
+                        try await Capture.draw(
                             host: host, folder: folder, checkLayout: launchArgs.contains("--check-layout"))
                     } catch {
                         FileHandle.standardError.write(Data("Render failed: \(error)\n".utf8))
@@ -112,6 +202,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                     try? FileManager.default.removeItem(at: directory)
                     exit(0)
                 }
+                return
+            }
+            if host.previewingSystem {
+                NSApp.setActivationPolicy(.regular)
+                trackLifecycle()
+                openPreview()
                 return
             }
         #endif
@@ -129,10 +225,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         // Give local updates the same cleanup behavior as Quit in the menu.
         signal(SIGTERM, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        source.setEventHandler { [weak self] in self?.requestQuit() }
+        source.setEventHandler { [weak self] in self?.beginQuit() }
         source.resume()
         terminateSignal = source
         let center = NSWorkspace.shared.notificationCenter
+        let pauses: [(Notification.Name, DashboardModel.Suspension, Bool)] = [
+            (NSWorkspace.willSleepNotification, .sleep, true),
+            (NSWorkspace.didWakeNotification, .sleep, false),
+            (NSWorkspace.screensDidSleepNotification, .display, true),
+            (NSWorkspace.screensDidWakeNotification, .display, false),
+            (NSWorkspace.sessionDidResignActiveNotification, .session, true),
+            (NSWorkspace.sessionDidBecomeActiveNotification, .session, false),
+        ]
+        for (name, reason, suspended) in pauses {
+            lifecycleObservers.append(
+                center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor in
+                        if reason == .display {
+                            self?.screenOff?.displayChanged(asleep: suspended)
+                        } else if suspended {
+                            self?.screenOff?.stop()
+                        }
+                        self?.host.dashboard.suspend(reason, suspended)
+                        if suspended {
+                            self?.popover?.close()
+                            (self?.host.registry.module("campus") as? CampusTool)?.banner.dismiss()
+                        }
+                        if suspended && reason == .session,
+                            let tool = self?.host.registry.module(NetworkTool.info.id) as? NetworkTool
+                        {
+                            await tool.lines.clearAuthorization()
+                        }
+                    }
+                })
+        }
         for (note, reason) in [
             (NSWorkspace.didWakeNotification, RefreshReason.wake),
             (NSWorkspace.sessionDidBecomeActiveNotification, .wake),
@@ -158,8 +284,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private func applyAppearance() {
         NSApp.appearance = host.preferences.theme.appearance
         window?.appearance = NSApp.appearance
+        monitor?.appearance = NSApp.appearance
         popover?.appearance = NSApp.appearance
-        popover?.animates = host.preferences.animate && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
 
     private func makeAppMenu() {
@@ -182,12 +308,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         ] {
             edits.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
         }
+        edits.addItem(.separator())
+        edits.addItem(withTitle: "搜索设置", action: #selector(findSettings), keyEquivalent: "f").target = self
         edit.submenu = edits
         let windows = NSMenuItem()
         menu.addItem(windows)
         let windowMenu = NSMenu(title: "窗口")
         windowMenu.addItem(withTitle: "打开工具箱", action: #selector(showMain), keyEquivalent: "1").target = self
         windowMenu.addItem(withTitle: "活动记录", action: #selector(showActivity), keyEquivalent: "2").target = self
+        windowMenu.addItem(withTitle: "独立监控窗口", action: #selector(showMonitor), keyEquivalent: "3").target = self
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: "后退", action: #selector(back), keyEquivalent: "[").target = self
+        windowMenu.addItem(withTitle: "前进", action: #selector(forward), keyEquivalent: "]").target = self
         let sidebarItem = windowMenu.addItem(
             withTitle: "切换侧边栏", action: #selector(NSSplitViewController.toggleSidebar(_:)), keyEquivalent: "s")
         sidebarItem.keyEquivalentModifierMask = [.command, .control]
@@ -230,10 +362,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         (host.registry.module("campus") as? CampusTool)?.banner.dismiss()
         let e = NSApp.currentEvent
         if e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true {
-            popover?.performClose(nil)
+            popover?.close()
             let menu = NSMenu(title: Host.name)
             menu.addItem(withTitle: "打开工具箱", action: #selector(showMain), keyEquivalent: "1").target = self
             menu.addItem(withTitle: "活动记录", action: #selector(showActivity), keyEquivalent: "2").target = self
+            menu.addItem(withTitle: "独立监控窗口", action: #selector(showMonitor), keyEquivalent: "3").target = self
             menu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
             menu.addItem(.separator())
             menu.addItem(
@@ -242,8 +375,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 3), in: sender)
             return
         }
-        if popover?.isShown == true {
-            popover?.performClose(nil)
+        if popover?.isVisible == true {
+            popover?.close()
         } else if ProcessInfo.processInfo.systemUptime - lastClosed > 0.16 {
             showPopover()
         }
@@ -254,52 +387,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             openWindow(nil)
             return
         }
-        if popover?.isShown == true { return }
-        let available = ToolMetrics.popoverHeight(screen: button.window?.screen?.visibleFrame.height ?? 700)
-        let pop = NSPopover()
-        pop.behavior = .transient
-        pop.animates = host.preferences.animate && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        pop.delegate = self
-        pop.appearance = NSApp.appearance
-        let content = Self.makePanel(host: host, available: available)
-        pop.contentViewController = content
-        popover = pop
+        if popover?.isVisible == true { return }
+        guard let window = button.window, let screen = window.screen else { return }
+        let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
         host.popoverVisible = true
-        measurePopover()
-        pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        pop.contentViewController?.view.window?.makeKey()
+        let panel = ControlPanelWindow(host: host, anchor: anchor, visible: screen.visibleFrame)
+        popover = panel
+        panel.didDismiss = { [weak self, weak panel] in
+            guard let self, let panel, self.popover === panel else { return }
+            self.host.popoverVisible = false
+            self.statusItem?.button?.highlight(false)
+            self.lastClosed = ProcessInfo.processInfo.systemUptime
+            self.popover = nil
+        }
+        panel.present(
+            animated: host.preferences.animate && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         button.highlight(true)
     }
     static func makePanel(host: Host, available: CGFloat) -> NSViewController {
+        // NSHostingView otherwise centers the new, taller content in the old
+        // frame for a layout pass. Only the panel owns its top-anchored size.
         let panel = QuickPanel(host: host, availableHeight: available)
+            #if DEBUG
+                .environment(\.panelTestID, host.buildingPanelID)
+            #endif
+            .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
         let content = NSHostingController(rootView: panel)
         content.sizingOptions = [.preferredContentSize]
         return content
     }
-    private func measurePopover() {
-        guard let pop = popover, let view = pop.contentViewController?.view else { return }
-        let natural = view.fittingSize
-        let maxHeight = ToolMetrics.popoverHeight(
-            screen: statusItem?.button?.window?.screen?.visibleFrame.height ?? 700)
-        pop.contentSize = ToolMetrics.quickSize(naturalHeight: natural.height, available: maxHeight)
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        popover?.close()
+        if let monitor, let screen = monitor.screen ?? NSScreen.main, !monitor.styleMask.contains(.fullScreen) {
+            let safe = screen.visibleFrame
+            let newFrame =
+                host.monitorFillsDesktop ? safe : MonitorWindow.restoredFrame(monitor.frame, inside: safe)
+            if monitor.frame != newFrame { monitor.setFrame(newFrame, display: true) }
+            updateMonitorFrame()
+        }
     }
-    func popoverDidClose(_ notification: Notification) {
-        guard let closed = notification.object as? NSPopover, closed === popover else { return }
-        host.popoverVisible = false
-        statusItem?.button?.highlight(false)
-        lastClosed = ProcessInfo.processInfo.systemUptime
-        popover = nil
+    @objc private func back() { if window?.isKeyWindow == true { host.goBack() } }
+    @objc private func forward() { if window?.isKeyWindow == true { host.goForward() } }
+    @objc private func showMonitor() { host.openMonitor() }
+    @objc private func findSettings() {
+        if window?.isKeyWindow != true { openWindow(host.destination) }
+        (window?.contentViewController as? ToolboxController)?.search()
     }
-    @objc private func showMain() { openWindow(host.registry.modules.first.map { .tool($0.descriptor.id) }) }
+    @objc private func showMain() {
+        host.showOverview()
+        openWindow(.dashboard)
+    }
     @objc private func showSettings() { openWindow(.settings) }
     @objc private func showActivity() { openWindow(.activity) }
     private func openWindow(_ destination: Destination?) {
-        popover?.performClose(nil)
-        if let destination {
-            host.destination = destination
-        } else if let first = host.registry.quickModules.first ?? host.registry.modules.first {
-            host.destination = .tool(first.descriptor.id)
-        }
+        if let destination { host.destination = destination } else { host.showOverview() }
         let w: NSWindow
         if let existing = window {
             w = existing
@@ -310,10 +451,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             w.center()
             if !host.preview { w.setFrameAutosaveName("CatToolbox.Main") }
         }
-        host.windowVisible = true
         if w.isMiniaturized { w.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
         w.makeKeyAndOrderFront(nil)
+        host.windowVisible = w.occlusionState.contains(.visible) && !w.isMiniaturized
+        popover?.close()
     }
     static func makeWindow(host: Host, staticPreview: Bool = false) -> NSWindow {
         let w = NSWindow(
@@ -337,28 +479,132 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         w.setFrame(originalFrame, display: false)
         return w
     }
-    func windowDidChangeOcclusionState(_ notification: Notification) {
-        if let window { host.windowVisible = window.occlusionState.contains(.visible) }
+    private func openDesktopMonitor() {
+        guard !isExiting, !preparingQuit else { return }
+        let board: NSWindow
+        if let monitor {
+            board = monitor
+        } else {
+            board = MonitorWindow.make(host: host)
+            monitor = board
+            board.delegate = self
+            if let screen = window?.screen ?? NSScreen.main {
+                let available = screen.visibleFrame
+                board.setFrame(available, display: false)
+            }
+            if !host.preview { board.setFrameAutosaveName("CatToolbox.Monitor") }
+        }
+        if board.isMiniaturized { board.deminiaturize(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        board.makeKeyAndOrderFront(nil)
+        host.monitorVisible = board.occlusionState.contains(.visible) && !board.isMiniaturized
+        updateMonitorFrame()
+        popover?.close()
     }
-    func windowWillClose(_ notification: Notification) {
-        host.windowVisible = false
+
+    private func updateMonitorFrame() {
+        guard let monitor, let screen = monitor.screen else { return }
+        host.monitorFullScreen = monitor.styleMask.contains(.fullScreen)
+        host.monitorFillsDesktop = MonitorWindow.fills(monitor.frame, available: screen.visibleFrame)
+    }
+
+    private func toggleDesktopFrame() {
+        guard let monitor, let screen = monitor.screen else { return }
+        if monitor.styleMask.contains(.fullScreen) {
+            monitor.toggleFullScreen(nil)
+            return
+        }
+        let available = screen.visibleFrame
+        if MonitorWindow.fills(monitor.frame, available: available) {
+            monitor.setFrame(MonitorWindow.restoredFrame(previousMonitorFrame, inside: available), display: true)
+        } else {
+            previousMonitorFrame = monitor.frame
+            monitor.setFrame(available, display: true)
+        }
+        updateMonitorFrame()
+    }
+
+    func windowDidResize(_ notification: Notification) { updateMonitorFrame() }
+    func windowDidMove(_ notification: Notification) { updateMonitorFrame() }
+    func windowDidEnterFullScreen(_ notification: Notification) { updateMonitorFrame() }
+    func windowDidExitFullScreen(_ notification: Notification) { updateMonitorFrame() }
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let changed = notification.object as? NSWindow else { return }
+        let shown =
+            changed.isVisible && changed.occlusionState.contains(.visible) && !changed.isMiniaturized
+            && !isExiting
+        if changed === window { host.windowVisible = shown }
+        if changed === monitor { host.monitorVisible = shown }
+    }
+    func windowDidMiniaturize(_ notification: Notification) { conceal(notification) }
+    func windowDidDeminiaturize(_ notification: Notification) { windowDidChangeOcclusionState(notification) }
+    func windowWillClose(_ notification: Notification) { conceal(notification) }
+    private func conceal(_ notification: Notification) {
+        guard let changed = notification.object as? NSWindow else { return }
+        if changed === window { host.windowVisible = false }
+        if changed === monitor { host.monitorVisible = false }
     }
     func windowDidBecomeKey(_ notification: Notification) {
+        guard let changed = notification.object as? NSWindow, changed === window else { return }
         host.login.refresh()
-        host.registry.refresh(.presentation)
+        host.refreshPresentation()
     }
+    /// A dedicated UI sample can start in the simulated panes. Only the isolated
+    /// preview bundle can opt in and its independent monitor remains available.
+    private func openPreview() {
+        #if DEBUG
+            if host.previewingSystem, Bundle.main.bundleIdentifier == "local.fairycat.CatToolbox.preview",
+                Bundle.main.object(forInfoDictionaryKey: "CatPreviewSettingsFirst") as? Bool == true
+            {
+                openWindow(window == nil ? .tool(AwakeTool.info.id) : host.destination)
+                return
+            }
+        #endif
+        openDesktopMonitor()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard host != nil else { return true }
-        if window?.isVisible == true { openWindow(host.destination) } else { showPopover() }
+        if host.previewingSystem {
+            openPreview()
+        } else if window?.isVisible == true {
+            openWindow(host.destination)
+        } else {
+            showPopover()
+        }
         return true
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        host?.previewingSystem == true
+    }
+    /// Give a user-initiated restore time for Touch ID or an administrator prompt.
+    /// Shutdown, logout and SIGTERM always take the bounded path below, even during a prompt.
+    @objc private func requestQuit() {
+        guard !isExiting, !preparingQuit, let host else { return }
+        guard let scene = host.registry.module(SceneTool.info.id) as? SceneTool,
+            scene.needsInteractiveQuit
+        else { return beginQuit() }
+        preparingQuit = true
+        popover?.close()
+        Task { @MainActor in
+            await scene.restoreBeforeUserQuit()
+            preparingQuit = false
+            beginQuit()
+        }
+    }
+
     /// AppKit can spin a nested modal loop inside terminate(). Starting that loop from
     /// a main-queue callback would prevent an asynchronous module's cleanup from running.
     /// For our own menu actions and signals, clean up first and then terminate synchronously.
-    @objc private func requestQuit() {
+    private func beginQuit() {
         guard !isExiting, let host else { return }
         isExiting = true
+        screenOff?.stop(quitting: true)
+        screenOff = nil
+        host.windowVisible = false
+        host.monitorVisible = false
+        popover?.close()
+        host.popoverVisible = false
         for token in lifecycleObservers { NSWorkspace.shared.notificationCenter.removeObserver(token) }
         lifecycleObservers = []
         let deadline = Timer(
@@ -373,7 +619,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard host != nil, !readyToQuit else { return .terminateNow }
         systemAwaitingReply = true
-        requestQuit()
+        beginQuit()
         return .terminateLater
     }
     @objc private func finishQuit() {

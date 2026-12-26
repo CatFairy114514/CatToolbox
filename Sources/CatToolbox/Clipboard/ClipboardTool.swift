@@ -85,7 +85,7 @@ final class ClipboardTool: ToolboxModule {
         if report.selected?.textSync == false { return "当前设备已在 Unic 中停止同步文字。" }
         if report.selected?.online == false { return "通道已开启，等待 Windows 上线。" }
         if !report.remote.installed { return "未检测到 UU 远程，暂停规则暂时无法生效。" }
-        return rules.enabled ? "使用 UU 远控时暂停 Unic，避免重复同步。" : "自动切换已关，远控时不会自动暂停。"
+        return rules.enabled ? "避免两端重复发送剪贴板内容。" : "仍可手动暂停同步。"
     }
 
     init(context: ToolContext) {
@@ -151,8 +151,16 @@ final class ClipboardTool: ToolboxModule {
         guard id != report.selectedID && !isActing else { return }
         request(.select(id), force: true)
     }
+    var mayOpenApplications: Bool {
+        #if DEBUG
+            !simulated
+        #else
+            true
+        #endif
+    }
+
     func openApplication(_ application: RelatedApp) {
-        guard let url = application.url else { return }
+        guard mayOpenApplications, let url = application.url else { return }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
             if error != nil { Task { @MainActor in self.notice("未能打开 \(application.rawValue)") } }
         }
